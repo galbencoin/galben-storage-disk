@@ -17,6 +17,7 @@ import (
 	"galben.org/node/internal/mining"
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
+	"galben.org/node/internal/storage/blockfile"
 	"galben.org/node/internal/validation"
 )
 
@@ -51,8 +52,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	var ids []state.Hash
 	views := []*state.View{v}
 	var frames [][]byte
-	for i := range 5 {
-		now := uint64(i * 300)
+	mine := func(v *state.View, key *identity.PrivateKey, now uint64) []byte {
 		j := must(mining.Build(v, mempool.New(validator, v, 1024), key.PublicKey(), pay, nil, now))
 		p := j.Challenge()
 		var n mining.Nonce
@@ -63,7 +63,11 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 				break
 			}
 		}
-		raw := must(j.Complete(n, v, validator, key, now))
+		return must(j.Complete(n, v, validator, key, now))
+	}
+	for i := range 5 {
+		now := uint64(i * 300)
+		raw := mine(v, key, now)
 		var b block.Block
 		check(t, b.UnmarshalBinary(raw))
 		next := validator.ValidateBlock(v, &b, now+300).View()
@@ -99,6 +103,89 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	openHistory := func(t *testing.T, height int) *Store {
 		return openVolume(t, height, c, nil, false)
 	}
+	t.Run("shared pending branch", func(t *testing.T) {
+		store := openHistory(t, 4)
+		check(t, store.Activate(views[4].Tip(), views[2]))
+		parent := views[4]
+		now := uint64(1200)
+		q := validator.NewPending(func() uint64 { return now })
+		q.SetHistoryProtector(store.ProtectHistory)
+		sibling := mine(parent, must(identity.GenerateKey()), now)
+		for _, raw := range [][]byte{frames[4], sibling} {
+			if r := q.Submit(parent, raw); r.Status != validation.PendingActivation {
+				t.Fatal(r)
+			}
+		}
+		check(t, store.prune(1, nil))
+		if store.historyRefs[parent.Tip()] != 2 || len(store.Pending()) != 0 {
+			t.Fatal("incorrect admission count")
+		}
+		now += 300
+		first, _, ok := q.Take(parent)
+		if !ok {
+			t.Fatal("missing first candidate")
+		}
+		q.Discard(first.View().Tip())
+		check(t, store.prune(1, nil))
+		if store.historyRefs[parent.Tip()] != 1 {
+			t.Fatal("shared parent released early")
+		}
+		rebuilt := views[2]
+		for _, id := range ids[2:4] {
+			r := validator.ValidateBytes(rebuilt, must(store.Block(id)), now)
+			if r.Status != validation.Valid {
+				t.Fatal(r)
+			}
+			rebuilt = r.View()
+		}
+		next, raw, ok := q.Take(rebuilt)
+		if !ok {
+			t.Fatal("missing surviving candidate")
+		}
+		var b block.Block
+		check(t, b.UnmarshalBinary(raw))
+		// A failed write returns the claim without releasing its history.
+		q.Release(b.Hash)
+		check(t, store.prune(1, nil))
+		if store.historyRefs[parent.Tip()] != 1 || len(must(store.Block(parent.Tip()))) == 0 {
+			t.Fatal("lost protection during retry")
+		}
+		next, _, ok = q.Take(rebuilt)
+		if !ok || next.View().Tip() != b.Hash {
+			t.Fatal("lost candidate during retry")
+		}
+		check(t, store.Save(&b, rebuilt, next.View()))
+		q.Saved(b.Hash)
+		if len(store.historyRefs) != 0 || len(store.Pending()) != 1 {
+			t.Fatal("missing durable handoff")
+		}
+		check(t, store.prune(1, nil))
+		check(t, store.Activate(views[2].Tip(), next.View()))
+		q.Confirm(b.Hash)
+		check(t, store.prune(1, nil))
+		if _, err := store.Block(parent.Tip()); !errors.Is(err, ErrMissing) {
+			t.Fatal("parent retained after activation", err)
+		}
+		check(t, must(store.Restore()).Audit())
+	})
+	t.Run("admission during pruning", func(t *testing.T) {
+		store := openHistory(t, 5)
+		if !must(store.pruneStep(1, true)) {
+			t.Fatal("missing continuation")
+		}
+		release := must(store.ProtectHistory(views[1].Tip()))
+		check(t, store.prune(1, nil))
+		for _, id := range ids[1:] {
+			if len(must(store.Undo(id))) == 0 {
+				t.Fatal("missing rollback data")
+			}
+		}
+		release()
+		check(t, store.prune(1, nil))
+		if _, err := store.Undo(ids[1]); !errors.Is(err, ErrMissing) {
+			t.Fatal("rollback data retained", err)
+		}
+	})
 	t.Run("volume pressure below quota", func(t *testing.T) {
 		cfg := c
 		cfg.MinFreeDiskGiB = 1

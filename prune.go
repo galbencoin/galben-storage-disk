@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"errors"
 	"iter"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -186,8 +187,41 @@ func (s *Store) prune(limit uint64, busy func() bool) error {
 	return nil
 }
 
+// ProtectHistory retains the path from a validated candidate's parent to
+// the active chain. Resolve the fork on each pass since the tip may change.
+func (s *Store) ProtectHistory(parent Hash) (func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, ErrClosed
+	}
+	if s.historyRefs == nil {
+		s.historyRefs = make(map[Hash]int)
+	}
+	s.historyRefs[parent]++
+	if s.historyRefs[parent] == 1 {
+		if s.cursor != nil && s.cursor.added != nil {
+			s.cursor.added[parent] = true
+		}
+		s.revision.Add(1)
+	}
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.historyRefs[parent] > 1 {
+			s.historyRefs[parent]--
+		} else if s.historyRefs[parent] == 1 {
+			delete(s.historyRefs, parent)
+			if s.cursor != nil && s.intents[parent] == 0 {
+				delete(s.cursor.added, parent)
+			}
+			s.revision.Add(1)
+		}
+	}), nil
+}
+
 // Keep pins until the end of the pass. Releasing a pin late is safe and a
-// revision change schedules another pass. Newly staged intents must be
+// revision change schedules another pass. New intents and parent pins must be
 // incorporated before the next deletion, including arrivals during a walk.
 type prunePins struct {
 	pinned      map[Hash]bool
@@ -224,6 +258,14 @@ func (p *prunePins) refresh(s *Store, b *pruneBudget) error {
 	c := s.cursor
 	if c.added == nil {
 		c.added = make(map[Hash]bool)
+		for id := range s.historyRefs {
+			if !b.visit() {
+				return ErrClosed
+			}
+			if err := p.include(s, id, b); err != nil {
+				return err
+			}
+		}
 		for id := range s.intents {
 			if !b.visit() {
 				return ErrClosed
@@ -239,7 +281,7 @@ func (p *prunePins) refresh(s *Store, b *pruneBudget) error {
 			if !b.visit() {
 				return ErrClosed
 			}
-			if s.intents[id] != 0 {
+			if s.intents[id] != 0 || s.historyRefs[id] != 0 {
 				if err := p.include(s, id, b); err != nil {
 					return err
 				}

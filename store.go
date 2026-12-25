@@ -103,6 +103,7 @@ type Store struct {
 	shrinking                 bool
 	earliest, sequence        uint64
 	intents                   map[Hash]uint64
+	historyRefs               map[Hash]int
 }
 
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }
@@ -411,6 +412,7 @@ func (s *Store) Close() error {
 		s.cursor.stop()
 		s.cursor = nil
 	}
+	s.historyRefs = nil
 	err := s.db.Close()
 	s.db = nil
 	return err
@@ -660,7 +662,7 @@ func (s *Store) Resolve(id Hash) error {
 		return err
 	}
 	delete(s.intents, id)
-	if s.cursor != nil {
+	if s.cursor != nil && s.historyRefs[id] == 0 {
 		delete(s.cursor.added, id)
 	}
 	s.revision.Add(1)
