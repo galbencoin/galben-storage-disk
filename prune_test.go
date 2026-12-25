@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -102,6 +106,272 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	}
 	openHistory := func(t *testing.T, height int) *Store {
 		return openVolume(t, height, c, nil, false)
+	}
+	indexSnapshot := func(t *testing.T, store *Store) map[string]string {
+		rows := make(map[string]string)
+		for _, prefix := range []byte{'T', 'A'} {
+			check(t, store.scan([]byte{prefix}, func(k, v []byte) error {
+				rows[string(k)] = string(v)
+				return nil
+			}))
+		}
+		return rows
+	}
+	for _, cut := range []string{"before-body", "after-body", "after-undo", "before-record", "after-record", "before-activation", "after-activation"} {
+		t.Run("history/"+cut, func(t *testing.T) {
+			store := openHistory(t, 0)
+			cfg := store.cfg
+			check(t, store.Close())
+			check(t, os.WriteFile(filepath.Join(cfg.DataDir, "genesis.bin"), must(g.MarshalBinary()), 0600))
+			check(t, os.WriteFile(filepath.Join(cfg.DataDir, "frame.bin"), frames[0], 0600))
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHistoryCrashWorker$")
+			cmd.Env = append(os.Environ(), "GALBEN_TEST_CRASH_DIR="+cfg.DataDir, "GALBEN_TEST_CRASH_POINT="+cut)
+			output, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 73 {
+				t.Fatalf("worker did not reach %s: %v %s", cut, err, output)
+			}
+			got := must(Open(cfg, net))
+			defer got.Close()
+			published := cut == "after-activation"
+			staged := published || cut == "after-record" || cut == "before-activation"
+			height := 0
+			if published {
+				height = 1
+			}
+			active := must(got.Restore())
+			if !bytes.Equal(active.Metadata(), views[height].Metadata()) || must(got.ActiveHash(0)) != g.Hash {
+				t.Fatal("wrong recovered tip or genesis")
+			}
+			check(t, active.Audit())
+			id, err := got.ActiveHash(1)
+			if published && (err != nil || id != ids[0]) || !published && !errors.Is(err, ErrMissing) {
+				t.Fatal("wrong height mapping", id, err)
+			}
+			pending := got.Pending()
+			if staged && !published {
+				if len(pending) != 1 || pending[0] != ids[0] {
+					t.Fatal("lost activation intent")
+				}
+			} else if len(pending) != 0 {
+				t.Fatal("unexpected activation intent")
+			}
+			reference := openHistory(t, 0)
+			if staged {
+				check(t, reference.StageFrame(must(DecodeFrame(frames[0])), views[0], views[1], true))
+				if !bytes.Equal(must(got.Block(ids[0])), frames[0]) || !bytes.Equal(must(got.Undo(ids[0])), must(reference.Undo(ids[0]))) {
+					t.Fatal("incorrect body or undo")
+				}
+			} else if _, err := got.Record(ids[0]); !errors.Is(err, ErrMissing) {
+				t.Fatal("uncommitted record survived", err)
+			}
+			if !maps.Equal(indexSnapshot(t, got), indexSnapshot(t, reference)) {
+				t.Fatal("transaction or address index diverged")
+			}
+			if !published {
+				if !staged {
+					check(t, got.StageFrame(must(DecodeFrame(frames[0])), views[0], views[1], true))
+				}
+				check(t, got.Activate(g.Hash, views[1]))
+			}
+			final := must(got.Restore())
+			if final.Tip() != ids[0] || len(got.Pending()) != 0 || must(got.ActiveHash(1)) != ids[0] {
+				t.Fatal("resume diverged")
+			}
+			check(t, final.Audit())
+		})
+	}
+	for _, visible := range []bool{false, true} {
+		t.Run("uncertain record", func(t *testing.T) {
+			cfg := c
+			cfg.DataDir = t.TempDir()
+			store := must(Open(cfg, net))
+			defer store.Close()
+			check(t, store.Save(g, nil, views[0]))
+			check(t, store.Activate(Hash{}, views[0]))
+			failure := errors.New("record sync failure")
+			frame := must(DecodeFrame(frames[0]))
+			err := store.stageWith(&frame.b, frame.raw, views[0], views[1], true, func(batch *pebble.Batch, opts *pebble.WriteOptions) error {
+				if !opts.Sync {
+					t.Fatal("unsynced record")
+				}
+				if visible {
+					check(t, batch.Commit(opts))
+				}
+				return failure
+			})
+			if !errors.Is(err, ErrUncertain) || !errors.Is(err, failure) || len(store.Pending()) != 0 {
+				t.Fatal("uncertain record published", err)
+			}
+			if !errors.Is(store.Activate(g.Hash, views[1]), failure) || !errors.Is(store.Resolve(ids[0]), ErrClosed) {
+				t.Fatal("uncertain store accepted work")
+			}
+			if !errors.Is(store.Close(), failure) {
+				t.Fatal("lost record error")
+			}
+			reopened := must(Open(cfg, net))
+			defer reopened.Close()
+			pending := reopened.Pending()
+			if visible && (len(pending) != 1 || pending[0] != ids[0]) || !visible && len(pending) != 0 {
+				t.Fatal("wrong recovered intent")
+			}
+			check(t, must(reopened.Restore()).Audit())
+		})
+	}
+	t.Run("movement coverage", func(t *testing.T) {
+		store := openHistory(t, 4)
+		_, cursor, err := store.MovementsPage(pay, nil, 1)
+		check(t, err)
+		if cursor == nil {
+			t.Fatal("expected another page")
+		}
+		// Remove a later block so the cursor key itself still exists.
+		check(t, store.drop(ids[1]))
+		if _, _, err = store.MovementsPage(pay, cursor, 1); !errors.Is(err, ErrCursorExpired) {
+			t.Fatal("cursor survived pruning", err)
+		}
+		page, next, err := store.MovementsPage(pay, nil, 6)
+		check(t, err)
+		if len(page) != 6 || next != nil || page[2].Height != 3 {
+			t.Fatal("incorrect retained coverage")
+		}
+		_, cursor, err = store.LatestMovementsPage(pay, nil, 1)
+		check(t, err)
+		var b block.Block
+		check(t, b.UnmarshalBinary(frames[1]))
+		check(t, store.Save(&b, views[1], views[2]))
+		if _, _, err = store.LatestMovementsPage(pay, cursor, 1); !errors.Is(err, ErrCursorExpired) {
+			t.Fatal("cursor survived history restoration", err)
+		}
+	})
+	t.Run("legacy address index migration", func(t *testing.T) {
+		store := openHistory(t, 3)
+		cfg := store.cfg
+		old := must(store.Movements(pay))
+		legacy := append(append([]byte{'A'}, pay[:]...), old[0].Block[:]...)
+		legacy = append(legacy, old[0].ID[:]...)
+		check(t, store.db.DeleteRange([]byte{'A'}, []byte{'B'}, pebble.Sync))
+		check(t, store.db.Set(legacy, make([]byte, 8), pebble.Sync))
+		check(t, store.db.Set([]byte("indexes"), []byte{3}, pebble.Sync))
+		check(t, store.Close())
+		reopened := must(Open(cfg, net))
+		defer reopened.Close()
+		if _, err := reopened.get(legacy); !errors.Is(err, ErrMissing) {
+			t.Fatal("legacy key survived migration", err)
+		}
+		page, next, err := reopened.MovementsPage(pay, nil, MaxMovementsPerPage)
+		check(t, err)
+		if next != nil || len(page) != len(old) {
+			t.Fatal("incomplete index rebuild")
+		}
+		for i := range page {
+			if page[i] != old[i] {
+				t.Fatal("migration changed a movement", i)
+			}
+		}
+	})
+	for _, mode := range []string{"incremental", "generation"} {
+		for _, outcome := range []string{"before", "absent", "visible"} {
+			t.Run(mode+"/"+outcome, func(t *testing.T) {
+				cfg := c
+				cfg.DataDir = t.TempDir()
+				store := must(Open(cfg, net))
+				defer store.Close()
+				check(t, store.Save(g, nil, views[0]))
+				check(t, store.Activate(Hash{}, views[0]))
+				target := 1
+				if mode == "generation" {
+					target = 2
+				}
+				for i := range target {
+					var b block.Block
+					check(t, b.UnmarshalBinary(frames[i]))
+					check(t, store.Stage(&b, views[i], views[i+1], i+1 == target))
+				}
+				next := views[target]
+				if mode == "generation" {
+					// Missing undo in the planner forces a full generation build.
+					r := store.live[next.Tip()]
+					r.undo = nil
+					store.live[next.Tip()] = r
+				}
+				generation := store.generation
+				failure := errors.New("injected sync failure")
+				if outcome == "before" {
+					store.available = func(string) (uint64, error) { return 0, failure }
+					err := store.Activate(views[0].Tip(), next)
+					if !errors.Is(err, failure) || errors.Is(err, ErrUncertain) || must(store.Restore()).Tip() != views[0].Tip() {
+						t.Fatal("preflight error changed the activation", err)
+					}
+					check(t, store.Close())
+				} else {
+					err := store.activate(views[0].Tip(), next, func(batch *pebble.Batch, opts *pebble.WriteOptions) error {
+						if !opts.Sync {
+							t.Fatal("unsynced activation")
+						}
+						if outcome == "visible" {
+							check(t, batch.Commit(opts))
+							if !bytes.Equal(must(store.get([]byte("current")))[1:], next.Metadata()) {
+								t.Fatal("marker not visible")
+							}
+						}
+						return failure
+					})
+					if !errors.Is(err, ErrUncertain) || !errors.Is(err, failure) || store.tip != views[0].Tip() || store.generation != generation {
+						t.Fatal("uncertain publication changed memory", err)
+					}
+					if _, err = store.Restore(); !errors.Is(err, failure) {
+						t.Fatal("read through uncertain handle", err)
+					}
+					if _, err = store.PruneStep(true); !errors.Is(err, ErrClosed) || !errors.Is(store.Resolve(next.Tip()), ErrClosed) || !errors.Is(store.Activate(views[0].Tip(), next), failure) {
+						t.Fatal("uncertain handle accepted work")
+					}
+					if err = store.Close(); !errors.Is(err, failure) {
+						t.Fatal("lost original failure", err)
+					}
+				}
+				reopened := must(Open(cfg, net))
+				defer reopened.Close()
+				want := views[0]
+				pending := reopened.Pending()
+				if outcome == "visible" {
+					want = next
+					if mode == "generation" {
+						generation = 1 - generation
+					}
+					if len(pending) != 0 {
+						t.Fatal("published intent survived")
+					}
+				} else if len(pending) != 1 || pending[0] != next.Tip() {
+					t.Fatal("lost unpublished intent")
+				}
+				got := must(reopened.Restore())
+				if reopened.generation != generation || !bytes.Equal(got.Metadata(), want.Metadata()) || must(reopened.ActiveHash(want.Height())) != want.Tip() {
+					t.Fatal("partial activation recovered")
+				}
+				check(t, got.Audit())
+			})
+		}
+	}
+	for _, damage := range []string{"height", "intent", "state"} {
+		t.Run("inconsistent "+damage, func(t *testing.T) {
+			store := openHistory(t, 2)
+			cfg := store.cfg
+			id := views[2].Tip()
+			switch damage {
+			case "height":
+				check(t, store.db.Set(at('H'+store.generation, 3), id[:], pebble.Sync))
+			case "intent":
+				check(t, store.db.Set(append([]byte{'J'}, id[:]...), binary.BigEndian.AppendUint64(nil, 1), pebble.Sync))
+			case "state":
+				check(t, store.db.Set([]byte{'D' + store.generation, 0}, []byte{1}, pebble.Sync))
+			}
+			check(t, store.Close())
+			if reopened, err := Open(cfg, net); err == nil {
+				reopened.Close()
+				t.Fatal("inconsistent storage opened for writing")
+			}
+		})
 	}
 	t.Run("shared pending branch", func(t *testing.T) {
 		store := openHistory(t, 4)
@@ -497,4 +767,53 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 			t.Fatal("protected body")
 		}
 	}
+}
+
+// Exit without closing Pebble or running deferred cleanup. The parent checks
+// durable state, never the visibility of writes in this process.
+func TestHistoryCrashWorker(t *testing.T) {
+	dir := os.Getenv("GALBEN_TEST_CRASH_DIR")
+	if dir == "" {
+		t.Skip("subprocess only")
+	}
+	cut := os.Getenv("GALBEN_TEST_CRASH_POINT")
+	stop := func(point string) {
+		if cut == point {
+			os.Exit(73)
+		}
+	}
+	var g block.Block
+	check(t, g.UnmarshalBinary(must(os.ReadFile(filepath.Join(dir, "genesis.bin")))))
+	net := must(protocol.NewTestNetwork(block.ChainID{1}, g.Hash))
+	net.Consensus.BaseDifficulty = 2
+	cfg := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"}))
+	store := must(Open(cfg, net))
+	parent := must(store.Restore())
+	frame := must(DecodeFrame(must(os.ReadFile(filepath.Join(dir, "frame.bin")))))
+	next := frame.Validate(must(validation.New(cfg.Validation)), parent, 300).View()
+	if next == nil {
+		t.Fatal("invalid test frame")
+	}
+	stop("before-body")
+	if cut == "after-body" || cut == "after-undo" {
+		store.files.Rotate()
+		must(store.files.Append(frame.raw))
+		stop("after-body")
+		must(store.undo.Append(must(next.UndoData(parent))))
+		stop("after-undo")
+	}
+	barrier := func(name string) func(*pebble.Batch, *pebble.WriteOptions) error {
+		return func(batch *pebble.Batch, opts *pebble.WriteOptions) error {
+			if !opts.Sync {
+				t.Fatal("unsynced commit", name)
+			}
+			stop("before-" + name)
+			check(t, batch.Commit(opts))
+			stop("after-" + name)
+			return nil
+		}
+	}
+	check(t, store.stageWith(&frame.b, frame.raw, parent, next, true, barrier("record")))
+	check(t, store.activate(parent.Tip(), next, barrier("activation")))
+	t.Fatal("unknown crash point", cut)
 }

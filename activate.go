@@ -3,6 +3,9 @@ package disk
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"log"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -10,6 +13,14 @@ import (
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
 )
+
+func (s *Store) commitBuild(batch *pebble.Batch) error {
+	start := time.Now()
+	err := batch.Commit(pebble.Sync)
+	s.persistence.Build += time.Since(start)
+	s.persistence.Builds++
+	return err
+}
 
 func (s *Store) discard(g byte) error {
 	b := s.db.NewBatch()
@@ -19,7 +30,20 @@ func (s *Store) discard(g byte) error {
 			return err
 		}
 	}
-	return b.Commit(pebble.Sync)
+	if err := s.commitBuild(b); err != nil {
+		return s.quarantine(err)
+	}
+	return nil
+}
+
+// Pebble can expose a batch before the WAL sync completes. Detach the
+// handle under mu so all users see a closed store until the owner drains
+// in-flight work and closes the actual database.
+func (s *Store) quarantine(err error) error {
+	s.activationErr = fmt.Errorf("%w: %w", ErrUncertain, err)
+	s.quarantined, s.db = s.db, nil
+	log.Printf("storage %s: %v", s.root, s.activationErr)
+	return s.activationErr
 }
 
 func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
@@ -34,8 +58,15 @@ func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
 // separate generation in bounded batches. "current" is the commit record:
 // recovery discards the other generation on either side of the atomic switch.
 func (s *Store) Activate(previous Hash, v *state.View) error {
+	return s.activate(previous, v, (*pebble.Batch).Commit)
+}
+
+func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch, *pebble.WriteOptions) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.activationErr != nil {
+		return s.activationErr
+	}
 	if s.db == nil {
 		return ErrClosed
 	}
@@ -107,8 +138,8 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 			if e := s.checkSpace(uint64(batch.Len())); e != nil {
 				return e
 			}
-			if e := batch.Commit(pebble.Sync); e != nil {
-				return s.writeError(e, uint64(batch.Len()))
+			if e := s.commitBuild(batch); e != nil {
+				return s.quarantine(s.writeError(e, uint64(batch.Len())))
 			}
 			batch.Close()
 			batch = s.db.NewBatch()
@@ -143,6 +174,11 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 			}
 		}
 	}
+	if _, waiting := s.locals[v.Tip()]; waiting {
+		if err = batch.Delete(key('L', v.Tip()), nil); err != nil {
+			return err
+		}
+	}
 	if err = batch.Delete(key('J', v.Tip()), nil); err != nil {
 		return err
 	}
@@ -153,12 +189,16 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	if err = s.checkSpace(uint64(batch.Len())); err != nil {
 		return err
 	}
-	if err = batch.Commit(pebble.Sync); err != nil {
-		current, readErr := s.get([]byte("current"))
-		if readErr != nil || !bytes.Equal(current, marker) {
-			return errors.Join(s.writeError(err, uint64(batch.Len())), readErr)
-		}
+	size := uint64(batch.Len())
+	start := time.Now()
+	err = commit(batch, pebble.Sync)
+	s.persistence.Activation += time.Since(start)
+	s.persistence.Activations++
+	if err != nil {
+		return s.quarantine(s.writeError(err, size))
 	}
+	start = time.Now()
+	s.recovered = nil
 	if alternatives != nil {
 		s.alternatives = alternatives
 	} else if delta != nil {
@@ -178,6 +218,7 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	s.tip = v.Tip()
 	s.initialized = true
 	s.generation = g
+	s.forgetLocal(s.tip)
 	delete(s.intents, s.tip)
 	if s.cursor != nil && s.historyRefs[s.tip] == 0 {
 		delete(s.cursor.added, s.tip)
@@ -185,18 +226,31 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	if alternatives != nil || delta != nil && delta.fork < s.earliest {
 		s.updateEarliest()
 	}
+	s.persistence.ActivePublish += time.Since(start)
+	s.persistence.PublishedTips++
 	return nil
 }
 
 func (s *Store) Restore() (*state.View, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activationErr != nil {
+		return nil, s.activationErr
+	}
+	if s.recovered != nil {
+		v := s.recovered
+		s.recovered = nil
+		return v, nil
+	}
 	if !s.initialized {
 		return nil, ErrMissing
 	}
 	meta, err := s.get([]byte("current"))
 	if err != nil {
 		return nil, err
+	}
+	if len(meta) != 1+state.MetadataSize || meta[0] != s.generation || Hash(meta[9:73]) != s.tip {
+		return nil, blockfile.ErrCorrupt
 	}
 	v, err := s.restore(meta[1:], func(visit func(state.Record) error) error {
 		return s.scan([]byte{'D' + s.generation}, func(k, data []byte) error {
@@ -218,6 +272,7 @@ func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) 
 	if err != nil {
 		return nil, err
 	}
+	var previous Hash
 	v, err := state.Restore(s.net, meta, func(h uint64) (block.Header, error) {
 		var valid bool
 		if h == 0 {
@@ -229,8 +284,15 @@ func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) 
 			return block.Header{}, errors.Join(blockfile.ErrCorrupt, it.Error())
 		}
 		r, e := s.record(Hash(it.Value()))
+		if e == nil && (r.Header.Height != h || h == 0 && Hash(it.Value()) != s.net.GenesisBlockHash || h > 0 && r.Header.PreviousBlockHash != previous) {
+			return block.Header{}, fmt.Errorf("active header at %d: %w", h, blockfile.ErrCorrupt)
+		}
+		previous = Hash(it.Value())
 		return r.Header, e
 	}, scan)
+	if err == nil && previous != s.tip {
+		err = fmt.Errorf("active height index ends at %x, expected %x: %w", previous, s.tip, blockfile.ErrCorrupt)
+	}
 	return v, errors.Join(err, it.Close())
 }
 

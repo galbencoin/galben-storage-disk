@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"sort"
@@ -39,7 +40,53 @@ func addresses(tx transaction.Transaction) map[state.Address]bool {
 	return a
 }
 
+// The ordered address index uses big-endian height and wire offset, then
+// transaction ID and block hash to distinguish payments on competing forks.
+func movementKey(a state.Address, height uint64, offset uint32, id state.ID, hash Hash) []byte {
+	k := append([]byte{'A'}, a[:]...)
+	k = binary.BigEndian.AppendUint64(k, height)
+	k = binary.BigEndian.AppendUint32(k, offset)
+	k = append(k, id[:]...)
+	return append(k, hash[:]...)
+}
+
+func (s *Store) movementRevision() (uint64, error) {
+	data, err := s.get([]byte("movementRevision"))
+	if err != nil {
+		return 0, err
+	}
+	if len(data) != 8 {
+		return 0, blockfile.ErrCorrupt
+	}
+	return binary.BigEndian.Uint64(data), nil
+}
+
+// Update coverage in the same batch as the address keys. A change to a
+// different branch does not invalidate an active-chain cursor.
+func (s *Store) advanceMovements(batch *pebble.Batch) error {
+	revision, err := s.movementRevision()
+	if err != nil && !errors.Is(err, ErrMissing) {
+		return err
+	}
+	return batch.Set([]byte("movementRevision"), binary.BigEndian.AppendUint64(nil, revision+1), nil)
+}
+
 func (s *Store) index(batch *pebble.Batch, b *block.Block, remove bool) error {
+	if s.cfg.AddressIndex && s.initialized && b.Header.Height <= s.live[s.tip].height {
+		active, err := s.active(b.Header.Height)
+		if err != nil {
+			return err
+		}
+		if active == b.Hash {
+			if err = s.advanceMovements(batch); err != nil {
+				return err
+			}
+		}
+	}
+	return s.writeIndexes(batch, b, remove)
+}
+
+func (s *Store) writeIndexes(batch *pebble.Batch, b *block.Block, remove bool) error {
 	if !s.cfg.TxIndex && !s.cfg.AddressIndex {
 		return nil
 	}
@@ -56,7 +103,6 @@ func (s *Store) index(batch *pebble.Batch, b *block.Block, remove bool) error {
 		}
 		loc := binary.BigEndian.AppendUint32(nil, offset)
 		loc = binary.BigEndian.AppendUint32(loc, uint32(len(raw)))
-		offset += uint32(len(raw))
 		add := func(k []byte) error {
 			if remove {
 				return batch.Delete(k, nil)
@@ -70,12 +116,12 @@ func (s *Store) index(batch *pebble.Batch, b *block.Block, remove bool) error {
 		}
 		if s.cfg.AddressIndex {
 			for a := range addresses(tx) {
-				k := append(append([]byte{'A'}, a[:]...), b.Hash[:]...)
-				if err = add(append(k, id[:]...)); err != nil {
+				if err = add(movementKey(a, b.Header.Height, offset, id, b.Hash)); err != nil {
 					return err
 				}
 			}
 		}
+		offset += uint32(len(raw))
 	}
 	return nil
 }
@@ -88,7 +134,9 @@ func (s *Store) ensureIndexes() error {
 		flags |= 1
 	}
 	if s.cfg.AddressIndex {
-		flags |= 2
+		// Bit 2 distinguishes ordered keys from the legacy address/hash/ID
+		// layout. A legacy marker forces the restartable rebuild below.
+		flags |= 2 | 4
 	}
 	prev, e := s.get([]byte("indexes"))
 	if e == nil && len(prev) == 1 && prev[0] == flags {
@@ -99,6 +147,11 @@ func (s *Store) ensureIndexes() error {
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
+	if s.cfg.AddressIndex {
+		if e = s.advanceMovements(batch); e != nil {
+			return e
+		}
+	}
 	if e = batch.Delete([]byte("indexes"), nil); e != nil {
 		return e
 	}
@@ -126,7 +179,7 @@ func (s *Store) ensureIndexes() error {
 			}
 			current := s.db.NewBatch()
 			defer current.Close()
-			if err = s.index(current, &b, false); err != nil {
+			if err = s.writeIndexes(current, &b, false); err != nil {
 				return err
 			}
 			return current.Commit(pebble.Sync)
@@ -148,18 +201,11 @@ type Location struct {
 func (s *Store) locations(prefix []byte) ([]Location, error) {
 	var out []Location
 	err := s.scan(prefix, func(k, v []byte) error {
-		if len(v) != 8 || len(k) < 113 {
+		if len(v) != 8 || len(k) != 113 {
 			return blockfile.ErrCorrupt
 		}
 		var loc Location
-		if k[0] == 'A' {
-			if len(k) != 161 {
-				return blockfile.ErrCorrupt
-			}
-			loc.ID = state.ID(k[113:])
-		} else {
-			loc.ID = state.ID(k[1:49])
-		}
+		loc.ID = state.ID(k[1:49])
 		loc.Block = Hash(k[49:113])
 		r, e := s.record(loc.Block)
 		if e != nil {
@@ -190,14 +236,145 @@ func (s *Store) locations(prefix []byte) ([]Location, error) {
 	return out, err
 }
 
-// Movements returns entries in the retained portion of the active chain.
+const MaxMovementsPerPage = 256
+
+var (
+	ErrMovementLimit  = errors.New("invalid movement page size")
+	ErrInvalidCursor  = errors.New("invalid movement cursor")
+	ErrCursorExpired  = errors.New("movement history changed, restart pagination")
+)
+
+// MovementCursor identifies the last returned active entry. Pass it back
+// unchanged for the same address and direction. It holds no database snapshot.
+type MovementCursor struct {
+	Address          state.Address
+	Tip, Block       Hash
+	Height, Revision uint64
+	Offset           uint32
+	ID               state.ID
+	Reverse          bool
+}
+
+// Movements returns all retained active entries, oldest first.
 func (s *Store) Movements(a state.Address) ([]Location, error) {
+	out, _, err := s.movements(a, nil, 0, false)
+	return out, err
+}
+
+// MovementsPage follows Movements order. Start with a nil cursor and stop
+// when the returned cursor is nil. Pruned bodies are absent from both APIs.
+func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int) ([]Location, *MovementCursor, error) {
+	if limit < 1 || limit > MaxMovementsPerPage {
+		return nil, nil, ErrMovementLimit
+	}
+	return s.movements(a, after, limit, false)
+}
+
+// LatestMovementsPage starts at the newest retained entry for the address.
+func (s *Store) LatestMovementsPage(a state.Address, after *MovementCursor, limit int) ([]Location, *MovementCursor, error) {
+	if limit < 1 || limit > MaxMovementsPerPage {
+		return nil, nil, ErrMovementLimit
+	}
+	return s.movements(a, after, limit, true)
+}
+
+func (s *Store) movements(a state.Address, after *MovementCursor, limit int, reverse bool) (out []Location, next *MovementCursor, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.cfg.AddressIndex {
-		return nil, ErrIndex
+		return nil, nil, ErrIndex
 	}
-	return s.locations(append([]byte{'A'}, a[:]...))
+	revision, err := s.movementRevision()
+	if err != nil {
+		return nil, nil, err
+	}
+	if after != nil {
+		if after.Address != a || after.Reverse != reverse {
+			return nil, nil, ErrInvalidCursor
+		}
+		if after.Tip != s.tip || after.Revision != revision {
+			return nil, nil, ErrCursorExpired
+		}
+	}
+	prefix := append([]byte{'A'}, a[:]...)
+	end := bytes.Clone(prefix)
+	for end[len(end)-1] == 255 {
+		end = end[:len(end)-1]
+	}
+	end[len(end)-1]++
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: end})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	start, step := it.First, it.Next
+	if reverse {
+		start, step = it.Last, it.Prev
+	}
+	var valid bool
+	if after == nil {
+		valid = start()
+	} else {
+		key := movementKey(a, after.Height, after.Offset, after.ID, after.Block)
+		if !it.SeekGE(key) || !bytes.Equal(it.Key(), key) {
+			if err = it.Error(); err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, ErrInvalidCursor
+		}
+		active, e := s.active(after.Height)
+		if e != nil && !errors.Is(e, ErrMissing) {
+			return nil, nil, e
+		}
+		if e != nil || active != after.Block {
+			return nil, nil, ErrInvalidCursor
+		}
+		valid = step()
+	}
+	var height uint64
+	var active Hash
+	var known bool
+	for ; valid; valid = step() {
+		k := it.Key()[len(prefix):]
+		if len(k) != 12+len(state.ID{})+len(Hash{}) {
+			return nil, nil, blockfile.ErrCorrupt
+		}
+		loc := Location{Height: binary.BigEndian.Uint64(k), Offset: binary.BigEndian.Uint32(k[8:]), ID: state.ID(k[12:]), Block: Hash(k[12+len(state.ID{}):])}
+		if !known || height != loc.Height {
+			height = loc.Height
+			active, err = s.active(height)
+			if errors.Is(err, ErrMissing) {
+				// A retained alternative can extend beyond the current tip.
+				if s.initialized && height <= s.live[s.tip].height {
+					return nil, nil, blockfile.ErrCorrupt
+				}
+				known = false
+				continue
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			known = true
+		}
+		if active != loc.Block {
+			continue
+		}
+		// Look ahead by one active row so the last full page needs no retry.
+		if limit > 0 && len(out) == limit {
+			last := out[len(out)-1]
+			return out, &MovementCursor{Address: a, Tip: s.tip, Block: last.Block, Height: last.Height, Revision: revision, Offset: last.Offset, ID: last.ID, Reverse: reverse}, nil
+		}
+		value, e := it.ValueAndErr()
+		if e != nil {
+			return nil, nil, e
+		}
+		if len(value) != 8 || binary.BigEndian.Uint32(value) != loc.Offset {
+			return nil, nil, blockfile.ErrCorrupt
+		}
+		loc.Length = binary.BigEndian.Uint32(value[4:])
+		out = append(out, loc)
+	}
+	return out, nil, it.Error()
 }
 
 func (s *Store) Transaction(id state.ID) (transaction.Transaction, error) {

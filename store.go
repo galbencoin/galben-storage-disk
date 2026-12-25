@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -22,6 +23,7 @@ import (
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
+	"galben.org/node/internal/validation"
 )
 
 var (
@@ -30,6 +32,8 @@ var (
 	ErrClosed  = errors.New("database closed")
 	ErrNetwork = errors.New("storage version or network mismatch")
 )
+
+var ErrUncertain = errors.New("activation durability uncertain, close and reopen storage")
 
 type Hash = state.Hash
 type Record struct {
@@ -77,7 +81,24 @@ func decode(raw []byte) (Record, error) {
 	return r, binary.Read(reader, binary.BigEndian, r.Undo)
 }
 
+// PersistenceStats is cumulative per open store. Commit times include WAL
+// waits. Publication measures only in-memory work after a successful commit.
+type PersistenceStats struct {
+	Body, Undo                      blockfile.AppendStats
+	Records, Activations, Builds    uint64
+	Record, Activation, Build       time.Duration
+	RecordPublish, ActivePublish    time.Duration
+	PublishedRecords, PublishedTips uint64
+}
+
+func (s *Store) PersistenceStats() PersistenceStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.persistence
+}
+
 type Store struct {
+	persistence               PersistenceStats
 	available                 func(string) (uint64, error)
 	volume                    volumeState
 	cursor                    *pruneCursor
@@ -89,6 +110,9 @@ type Store struct {
 	segmentKnown, segmentSide bool
 	mu                        sync.RWMutex
 	db                        *pebble.DB
+	quarantined               *pebble.DB
+	activationErr             error
+	recovered                 *state.View
 	root                      string
 	cfg                       config.Config
 	net                       protocol.NetworkConfig
@@ -104,6 +128,8 @@ type Store struct {
 	earliest, sequence        uint64
 	intents                   map[Hash]uint64
 	historyRefs               map[Hash]int
+	locals                    map[Hash]LocalCandidate
+	localBytes                uint64
 }
 
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }
@@ -173,6 +199,25 @@ func (s *Store) ActiveHash(height uint64) (Hash, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.active(height)
+}
+
+// RetainedPath checks the live body references under one pruning snapshot.
+// The common ancestor itself can be a pruned active header.
+func (s *Store) RetainedPath(id Hash, height uint64, ancestor Hash, fork uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil || height < fork {
+		return false
+	}
+	for height > fork {
+		r, ok := s.live[id]
+		if !ok || r.body.Length == 0 || r.height != height {
+			return false
+		}
+		id = r.parent
+		height--
+	}
+	return id == ancestor
 }
 
 func (s *Store) Block(hash Hash) ([]byte, error) {
@@ -302,6 +347,17 @@ func (s *Store) recover() error {
 	}); err != nil {
 		return err
 	}
+	if !s.initialized && len(s.intents) != 0 {
+		return fmt.Errorf("activation intents without current: %w", blockfile.ErrCorrupt)
+	}
+	for id := range s.intents {
+		if id == s.tip {
+			return fmt.Errorf("current tip %x still has an activation intent: %w", id, blockfile.ErrCorrupt)
+		}
+		if _, e := s.record(id); e != nil {
+			return fmt.Errorf("activation intent %x: %w", id, errors.Join(blockfile.ErrCorrupt, e))
+		}
+	}
 	var current Record
 	if legacy && s.initialized {
 		current, err = s.record(s.tip)
@@ -323,6 +379,9 @@ func (s *Store) recover() error {
 		hash, e := r.Header.Hash()
 		if e != nil || hash != Hash(k[1:]) {
 			return blockfile.ErrCorrupt
+		}
+		if !s.initialized && r.Header.Height != 0 {
+			return fmt.Errorf("block at height %d without current: %w", r.Header.Height, blockfile.ErrCorrupt)
 		}
 		if r.Body.Length != 0 {
 			ends[r.Body.File] = max(ends[r.Body.File], r.Body.End())
@@ -351,10 +410,15 @@ func (s *Store) recover() error {
 	}
 	// Stream the active height index once instead of a lookup per body.
 	if s.initialized {
+		var height uint64
 		if err = s.scan([]byte{'H' + s.generation}, func(k, data []byte) error {
 			if len(k) != 9 || len(data) != len(Hash{}) {
 				return blockfile.ErrCorrupt
 			}
+			if binary.BigEndian.Uint64(k[1:]) != height {
+				return fmt.Errorf("active height gap at %d: %w", height, blockfile.ErrCorrupt)
+			}
+			height++
 			id := Hash(data)
 			if r, ok := s.live[id]; ok && r.height != binary.BigEndian.Uint64(k[1:]) {
 				return blockfile.ErrCorrupt
@@ -364,6 +428,22 @@ func (s *Store) recover() error {
 		}); err != nil {
 			return err
 		}
+		// Validate the selected generation before destructive recovery or replay.
+		v, e := s.Restore()
+		if e != nil {
+			return fmt.Errorf("restore generation %d: %w", s.generation, e)
+		}
+		if height == 0 || height-1 != v.Height() || v.Tip() != s.tip || !bytes.Equal(p[1:], v.Metadata()) {
+			return fmt.Errorf("current disagrees with active heights or state: %w", blockfile.ErrCorrupt)
+		}
+		tip, e := s.record(s.tip)
+		if e != nil || tip.Body.Length == 0 || tip.AccumulatedWork().Cmp(v.Work()) != 0 {
+			return fmt.Errorf("active tip %x: %w", s.tip, errors.Join(blockfile.ErrCorrupt, e))
+		}
+		if e = v.Audit(); e != nil {
+			return fmt.Errorf("audit generation %d: %w", s.generation, errors.Join(blockfile.ErrCorrupt, e))
+		}
+		s.recovered = v
 	}
 	for id := range candidates {
 		s.alternatives[id] = s.live[id]
@@ -399,23 +479,29 @@ func (s *Store) recover() error {
 			return err
 		}
 	}
+	if err = s.loadLocals(); err != nil {
+		return err
+	}
 	return s.ensureIndexes()
 }
 
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.db == nil {
-		return nil
+	db := s.db
+	if db == nil {
+		db = s.quarantined
+		if db == nil {
+			return s.activationErr
+		}
 	}
 	if s.cursor != nil {
 		s.cursor.stop()
 		s.cursor = nil
 	}
 	s.historyRefs = nil
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.db, s.quarantined, s.recovered = nil, nil, nil
+	return errors.Join(s.activationErr, db.Close())
 }
 
 // Keep a margin after a failed write so that the next small write does not
@@ -503,6 +589,40 @@ func (s *Store) writeError(err error, needed uint64) error {
 	return err
 }
 
+// Frame binds an immutable wire snapshot to its decoding. No caller can
+// supply a different body for indexing or replace the bytes before append.
+type Frame struct {
+	raw []byte
+	b   block.Block
+}
+
+func DecodeFrame(raw []byte) (*Frame, error) {
+	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
+		return nil, block.ErrFormat
+	}
+	f := &Frame{raw: bytes.Clone(raw)}
+	if err := f.b.UnmarshalBinary(f.raw); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (f *Frame) Header() block.Header { return f.b.Header }
+func (f *Frame) Hash() Hash           { return f.b.Hash }
+func (f *Frame) CheckHash() error     { return f.b.CheckHash() }
+
+func (f *Frame) Validate(v *validation.Validator, parent *state.View, now uint64) validation.Result {
+	return v.ValidateBlock(parent, &f.b, now)
+}
+
+// StageFrame borrows the frame until the synchronous write returns.
+func (s *Store) StageFrame(f *Frame, parent, next *state.View, complete bool) error {
+	if f == nil || f.raw == nil {
+		return block.ErrFormat
+	}
+	return s.stage(&f.b, f.raw, parent, next, complete)
+}
+
 // Save writes a validated candidate, independently of whether it wins selection.
 func (s *Store) Save(b *block.Block, parent, next *state.View) error {
 	return s.Stage(b, parent, next, true)
@@ -510,6 +630,14 @@ func (s *Store) Save(b *block.Block, parent, next *state.View) error {
 
 // Stage records an intent only for a complete unit of adoption.
 func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) error {
+	return s.stage(b, nil, parent, next, complete)
+}
+
+func (s *Store) stage(b *block.Block, raw []byte, parent, next *state.View, complete bool) error {
+	return s.stageWith(b, raw, parent, next, complete, (*pebble.Batch).Commit)
+}
+
+func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, complete bool, commit func(*pebble.Batch, *pebble.WriteOptions) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
@@ -518,9 +646,12 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	if b == nil || next == nil || next.Config() != s.net || next.Tip() != b.Hash {
 		return ErrNetwork
 	}
-	raw, err := b.MarshalBinary()
-	if err != nil {
-		return err
+	if raw == nil {
+		var err error
+		raw, err = b.MarshalBinary()
+		if err != nil {
+			return err
+		}
 	}
 	r, err := s.record(b.Hash)
 	fresh := errors.Is(err, ErrMissing)
@@ -542,6 +673,11 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	}
 	intent := complete && s.initialized && active != b.Hash && s.intents[b.Hash] == 0
 	if !intent && !fresh && r.Body.Length != 0 && (parent == nil || len(r.Undo) != 0) {
+		if complete {
+			if err = s.dropLocal(b.Hash); err != nil {
+				return s.quarantine(err)
+			}
+		}
 		return nil
 	}
 	batch := s.db.NewBatch()
@@ -584,14 +720,14 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 		s.segmentKnown, s.segmentSide = b.Header.Height != 0, side
 	}
 	if r.Body.Length == 0 {
-		r.Body, err = s.files.Append(raw)
+		r.Body, err = s.files.AppendMeasured(raw, &s.persistence.Body)
 		if err != nil {
 			return s.writeError(err, required)
 		}
 	}
 	for len(data) > 0 {
 		n := min(len(data), config.MaxUndoFileSize-blockfile.HeaderSize)
-		ref, e := s.undo.Append(data[:n])
+		ref, e := s.undo.AppendMeasured(data[:n], &s.persistence.Undo)
 		if e != nil {
 			return s.writeError(e, required)
 		}
@@ -605,6 +741,13 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	if err = batch.Set(key('B', b.Hash), encoded, nil); err != nil {
 		return err
 	}
+	// Replace the waiting record and publish the intent in one synced batch.
+	_, waiting := s.locals[b.Hash]
+	if complete && waiting {
+		if err = batch.Delete(key('L', b.Hash), nil); err != nil {
+			return err
+		}
+	}
 	if intent {
 		s.sequence++
 		if err = batch.Set(key('J', b.Hash), binary.BigEndian.AppendUint64(nil, s.sequence), nil); err != nil {
@@ -614,9 +757,14 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	if err = s.checkSpace(uint64(batch.Len())); err != nil {
 		return s.writeError(err, required)
 	}
-	if err = batch.Commit(pebble.Sync); err != nil {
-		return fmt.Errorf("publish record: %w", s.writeError(err, required))
+	start := time.Now()
+	err = commit(batch, pebble.Sync)
+	s.persistence.Record += time.Since(start)
+	s.persistence.Records++
+	if err != nil {
+		return s.quarantine(fmt.Errorf("publish record: %w", s.writeError(err, required)))
 	}
+	start = time.Now()
 	if intent {
 		s.intents[b.Hash] = s.sequence
 		if s.cursor != nil && s.cursor.added != nil {
@@ -624,6 +772,9 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 		}
 	}
 	s.revision.Add(1)
+	if complete && waiting {
+		s.forgetLocal(b.Hash)
+	}
 	s.track(b.Hash, r)
 	if r.Header.Height != 0 {
 		s.used += r.Size() - oldSize
@@ -635,6 +786,8 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 			s.alternatives[b.Hash] = s.live[b.Hash]
 		}
 	}
+	s.persistence.RecordPublish += time.Since(start)
+	s.persistence.PublishedRecords++
 	return nil
 }
 
@@ -659,7 +812,7 @@ func (s *Store) Resolve(id Hash) error {
 		return nil
 	}
 	if err := s.db.Delete(key('J', id), pebble.Sync); err != nil {
-		return err
+		return s.quarantine(err)
 	}
 	delete(s.intents, id)
 	if s.cursor != nil && s.historyRefs[id] == 0 {
@@ -711,5 +864,5 @@ func (s *Store) Usage() (Usage, error) {
 func (s *Store) HasPending() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.intents) != 0
+	return len(s.intents) != 0 || len(s.locals) != 0
 }

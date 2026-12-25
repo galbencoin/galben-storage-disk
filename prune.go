@@ -195,6 +195,15 @@ func (s *Store) ProtectHistory(parent Hash) (func(), error) {
 	if s.db == nil {
 		return nil, ErrClosed
 	}
+	s.retainHistory(parent)
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.releaseHistory(parent)
+	}), nil
+}
+
+func (s *Store) retainHistory(parent Hash) {
 	if s.historyRefs == nil {
 		s.historyRefs = make(map[Hash]int)
 	}
@@ -205,19 +214,18 @@ func (s *Store) ProtectHistory(parent Hash) (func(), error) {
 		}
 		s.revision.Add(1)
 	}
-	return sync.OnceFunc(func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.historyRefs[parent] > 1 {
-			s.historyRefs[parent]--
-		} else if s.historyRefs[parent] == 1 {
-			delete(s.historyRefs, parent)
-			if s.cursor != nil && s.intents[parent] == 0 {
-				delete(s.cursor.added, parent)
-			}
-			s.revision.Add(1)
+}
+
+func (s *Store) releaseHistory(parent Hash) {
+	if s.historyRefs[parent] > 1 {
+		s.historyRefs[parent]--
+	} else if s.historyRefs[parent] == 1 {
+		delete(s.historyRefs, parent)
+		if s.cursor != nil && s.intents[parent] == 0 {
+			delete(s.cursor.added, parent)
 		}
-	}), nil
+		s.revision.Add(1)
+	}
 }
 
 // Keep pins until the end of the pass. Releasing a pin late is safe and a
