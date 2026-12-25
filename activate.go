@@ -1,0 +1,294 @@
+package disk
+
+import (
+	"bytes"
+	"errors"
+
+	"github.com/cockroachdb/pebble/v2"
+
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/state"
+	"galben.org/node/internal/storage/blockfile"
+)
+
+func (s *Store) discard(g byte) error {
+	b := s.db.NewBatch()
+	defer b.Close()
+	for _, p := range []byte{'H' + g, 'D' + g} {
+		if err := b.DeleteRange([]byte{p}, []byte{p + 1}, nil); err != nil {
+			return err
+		}
+	}
+	return b.Commit(pebble.Sync)
+}
+
+func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
+	k := append([]byte{'D' + g}, r.Key...)
+	if !r.Present {
+		return b.Delete(k, nil)
+	}
+	return b.Set(k, r.Value[:], nil)
+}
+
+// Extensions and small forks use one synchronous batch. Larger forks build a
+// separate generation in bounded batches. "current" is the commit record:
+// recovery discards the other generation on either side of the atomic switch.
+func (s *Store) Activate(previous Hash, v *state.View) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrClosed
+	}
+	if previous != s.tip || v == nil || v.Config() != s.net {
+		return state.ErrParent
+	}
+	if err := s.checkSpace(0); err != nil {
+		return err
+	}
+	tip, err := s.record(v.Tip())
+	if err != nil {
+		return err
+	}
+	if tip.Body.Length == 0 {
+		return ErrMissing
+	}
+	g := s.generation
+	var alternatives map[Hash]liveRecord
+	var delta *forkDelta
+	if s.initialized && tip.Header.PreviousBlockHash != previous {
+		delta, err = s.planFork(v.Tip())
+		if err != nil {
+			return err
+		}
+	}
+	batch := s.db.NewBatch()
+	defer func() { batch.Close() }()
+	if s.initialized && tip.Header.PreviousBlockHash == previous {
+		for _, k := range v.ChangedKeys() {
+			if err = storeRecord(batch, g, v.Record(k)); err != nil {
+				return err
+			}
+		}
+		id := v.Tip()
+		if err = batch.Set(at('H'+g, v.Height()), id[:], nil); err != nil {
+			return err
+		}
+	} else if delta != nil {
+		for k := range delta.keys {
+			if err = storeRecord(batch, g, v.Record(k)); err != nil {
+				return err
+			}
+		}
+		for _, id := range delta.detached {
+			if h := s.live[id].height; h > v.Height() {
+				if err = batch.Delete(at('H'+g, h), nil); err != nil {
+					return err
+				}
+			}
+		}
+		for _, id := range delta.attached {
+			if err = batch.Set(at('H'+g, s.live[id].height), id[:], nil); err != nil {
+				return err
+			}
+		}
+	} else {
+		g = 1 - g
+		alternatives = make(map[Hash]liveRecord)
+		for id, r := range s.live {
+			alternatives[id] = r
+		}
+		if err = s.discard(g); err != nil {
+			return err
+		}
+		flush := func() error {
+			if batch.Len() < 16<<20 {
+				return nil
+			}
+			if e := s.checkSpace(uint64(batch.Len())); e != nil {
+				return e
+			}
+			if e := batch.Commit(pebble.Sync); e != nil {
+				return s.writeError(e, uint64(batch.Len()))
+			}
+			batch.Close()
+			batch = s.db.NewBatch()
+			return nil
+		}
+		if err = v.Walk(func(r state.Record) error {
+			if e := storeRecord(batch, g, r); e != nil {
+				return e
+			}
+			return flush()
+		}); err != nil {
+			return err
+		}
+		for h := uint64(0); ; h++ {
+			header, ok := v.Header(h)
+			if !ok {
+				return state.ErrContext
+			}
+			id, e := header.Hash()
+			if e != nil {
+				return e
+			}
+			delete(alternatives, id)
+			if e = batch.Set(at('H'+g, h), id[:], nil); e != nil {
+				return e
+			}
+			if e = flush(); e != nil {
+				return e
+			}
+			if h == v.Height() {
+				break
+			}
+		}
+	}
+	if err = batch.Delete(key('J', v.Tip()), nil); err != nil {
+		return err
+	}
+	marker := append([]byte{g}, v.Metadata()...)
+	if err = batch.Set([]byte("current"), marker, nil); err != nil {
+		return err
+	}
+	if err = s.checkSpace(uint64(batch.Len())); err != nil {
+		return err
+	}
+	if err = batch.Commit(pebble.Sync); err != nil {
+		current, readErr := s.get([]byte("current"))
+		if readErr != nil || !bytes.Equal(current, marker) {
+			return errors.Join(s.writeError(err, uint64(batch.Len())), readErr)
+		}
+	}
+	if alternatives != nil {
+		s.alternatives = alternatives
+	} else if delta != nil {
+		for _, id := range delta.detached {
+			s.alternatives[id] = s.live[id]
+		}
+		for _, id := range delta.attached {
+			delete(s.alternatives, id)
+		}
+	} else {
+		delete(s.alternatives, v.Tip())
+	}
+	if alternatives != nil || delta != nil {
+		s.forkRevision++
+	}
+	s.revision.Add(1)
+	s.tip = v.Tip()
+	s.initialized = true
+	s.generation = g
+	delete(s.intents, s.tip)
+	if s.cursor != nil {
+		delete(s.cursor.added, s.tip)
+	}
+	if alternatives != nil || delta != nil && delta.fork < s.earliest {
+		s.updateEarliest()
+	}
+	return nil
+}
+
+func (s *Store) Restore() (*state.View, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.initialized {
+		return nil, ErrMissing
+	}
+	meta, err := s.get([]byte("current"))
+	if err != nil {
+		return nil, err
+	}
+	v, err := s.restore(meta[1:], func(visit func(state.Record) error) error {
+		return s.scan([]byte{'D' + s.generation}, func(k, data []byte) error {
+			if len(data) != 16 {
+				return blockfile.ErrCorrupt
+			}
+			return visit(state.Record{Key: string(k[1:]), Value: state.Amount(data), Present: true})
+		})
+	})
+	if errors.Is(err, ErrMissing) {
+		return nil, blockfile.ErrCorrupt
+	}
+	return v, err
+}
+
+func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) (*state.View, error) {
+	prefix := 'H' + s.generation
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix}, UpperBound: []byte{prefix + 1}})
+	if err != nil {
+		return nil, err
+	}
+	v, err := state.Restore(s.net, meta, func(h uint64) (block.Header, error) {
+		var valid bool
+		if h == 0 {
+			valid = it.First()
+		} else {
+			valid = it.Next()
+		}
+		if !valid || !bytes.Equal(it.Key(), at(prefix, h)) || len(it.Value()) != len(Hash{}) {
+			return block.Header{}, errors.Join(blockfile.ErrCorrupt, it.Error())
+		}
+		r, e := s.record(Hash(it.Value()))
+		return r.Header, e
+	}, scan)
+	return v, errors.Join(err, it.Close())
+}
+
+type forkDelta struct {
+	detached, attached []Hash
+	fork               uint64
+	keys               map[string]struct{}
+}
+
+// planFork reads both paths before touching the batch. Missing history or
+// excessive work selects the generation switch. Damaged data stops the commit.
+func (s *Store) planFork(target Hash) (*forkDelta, error) {
+	const maxSteps = 32
+	remaining := uint64(8 << 20)
+	d := &forkDelta{keys: make(map[string]struct{})}
+	a, b := s.tip, target
+	for a != b {
+		left, lok := s.live[a]
+		right, rok := s.live[b]
+		if !lok || !rok || len(d.detached)+len(d.attached) >= maxSteps {
+			return nil, nil
+		}
+		if left.height >= right.height {
+			d.detached = append(d.detached, a)
+			a = left.parent
+		} else {
+			d.attached = append(d.attached, b)
+			b = right.parent
+		}
+	}
+	common, ok := s.live[a]
+	if !ok {
+		return nil, nil
+	}
+	d.fork = common.height
+	for _, path := range [][]Hash{d.detached, d.attached} {
+		for i, id := range path {
+			r := s.live[id]
+			if r.height != d.fork+uint64(len(path)-i) {
+				return nil, blockfile.ErrCorrupt
+			}
+			if len(r.undo) == 0 {
+				return nil, nil
+			}
+			for _, ref := range r.undo {
+				if ref.Length > remaining {
+					return nil, nil
+				}
+				remaining -= ref.Length
+			}
+			data, err := s.readUndo(r.undo)
+			if err != nil {
+				return nil, err
+			}
+			if err = state.DecodeUndo(data, func(r state.Record) error { d.keys[r.Key] = struct{}{}; return nil }); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return d, nil
+}
