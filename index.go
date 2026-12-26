@@ -160,7 +160,7 @@ func (s *Store) ensureIndexes() error {
 			return e
 		}
 	}
-	if e = batch.Commit(pebble.Sync); e != nil {
+	if e = s.commitDurable("reset indexes", batch, 0, nil); e != nil {
 		return e
 	}
 	if flags != 0 {
@@ -182,13 +182,13 @@ func (s *Store) ensureIndexes() error {
 			if err = s.writeIndexes(current, &b, false); err != nil {
 				return err
 			}
-			return current.Commit(pebble.Sync)
+			return s.commitDurable("rebuild indexes", current, 0, nil)
 		})
 		if e != nil {
 			return e
 		}
 	}
-	return s.db.Set([]byte("indexes"), []byte{flags}, pebble.Sync)
+	return s.setDurable("publish indexes", []byte("indexes"), []byte{flags}, 0)
 }
 
 type Location struct {

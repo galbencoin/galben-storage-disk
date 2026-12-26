@@ -33,7 +33,7 @@ var (
 	ErrNetwork = errors.New("storage version or network mismatch")
 )
 
-var ErrUncertain = errors.New("activation durability uncertain, close and reopen storage")
+var ErrUncertain = errors.New("storage durability uncertain, close and reopen storage")
 
 type Hash = state.Hash
 type Record struct {
@@ -100,6 +100,7 @@ func (s *Store) PersistenceStats() PersistenceStats {
 type Store struct {
 	persistence               PersistenceStats
 	available                 func(string) (uint64, error)
+	commit                    func(*pebble.Batch, *pebble.WriteOptions) error
 	volume                    volumeState
 	cursor                    *pruneCursor
 	stats                     PruneStats
@@ -111,7 +112,7 @@ type Store struct {
 	mu                        sync.RWMutex
 	db                        *pebble.DB
 	quarantined               *pebble.DB
-	activationErr             error
+	activationErr             atomic.Pointer[error]
 	recovered                 *state.View
 	root                      string
 	cfg                       config.Config
@@ -304,7 +305,7 @@ func (s *Store) recover() error {
 				return ErrNetwork
 			}
 		}
-		if err = s.db.Set([]byte("network"), fingerprint.Bytes(), pebble.Sync); err != nil {
+		if err = s.setDurable("write network fingerprint", []byte("network"), fingerprint.Bytes(), 0); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -392,7 +393,7 @@ func (s *Store) recover() error {
 		}
 		if legacy && s.initialized && (bytes.Compare(r.Work[:], current.Work[:]) > 0 || r.Work == current.Work && r.Header.Height > current.Header.Height) {
 			s.sequence++
-			if e = s.db.Set(key('J', hash), binary.BigEndian.AppendUint64(nil, s.sequence), pebble.Sync); e != nil {
+			if e = s.setDurable("recover intent", key('J', hash), binary.BigEndian.AppendUint64(nil, s.sequence), 0); e != nil {
 				return e
 			}
 			s.intents[hash] = s.sequence
@@ -476,7 +477,7 @@ func (s *Store) recover() error {
 	}
 	s.updateEarliest()
 	if legacy {
-		if err = s.db.Set([]byte("network"), fingerprint.Bytes(), pebble.Sync); err != nil {
+		if err = s.setDurable("write network fingerprint", []byte("network"), fingerprint.Bytes(), 0); err != nil {
 			return err
 		}
 	}
@@ -493,7 +494,7 @@ func (s *Store) Close() error {
 	if db == nil {
 		db = s.quarantined
 		if db == nil {
-			return s.activationErr
+			return s.PersistenceError()
 		}
 	}
 	if s.cursor != nil {
@@ -502,7 +503,7 @@ func (s *Store) Close() error {
 	}
 	s.historyRefs = nil
 	s.db, s.quarantined, s.recovered = nil, nil, nil
-	return errors.Join(s.activationErr, db.Close())
+	return errors.Join(s.PersistenceError(), db.Close())
 }
 
 // Keep a margin after a failed write so that the next small write does not
@@ -570,7 +571,7 @@ func (s *Store) checkSpace(n uint64) error {
 		return nil
 	}
 	if err := s.measureSpace(); err != nil {
-		return err
+		return s.writeError(err, n)
 	}
 	if !s.fits(n) {
 		s.requestSpace(n)
@@ -588,6 +589,49 @@ func (s *Store) writeError(err error, needed uint64) error {
 		return errors.Join(blockfile.ErrSpace, err)
 	}
 	return err
+}
+
+// Batch construction and space checks precede the commit boundary. Once a
+// synchronous commit is attempted, even ENOSPC cannot prove that the batch
+// was not published. Keep both the original error and the space diagnosis.
+func (s *Store) commitDurable(operation string, batch *pebble.Batch, needed uint64, commit func(*pebble.Batch, *pebble.WriteOptions) error) error {
+	if commit == nil {
+		commit = s.commit
+	}
+	if commit == nil {
+		commit = (*pebble.Batch).Commit
+	}
+	needed = max(needed, uint64(batch.Len()))
+	if err := commit(batch, pebble.Sync); err != nil {
+		return s.quarantine(fmt.Errorf("%s: %w", operation, s.writeError(err, needed)))
+	}
+	return nil
+}
+
+func (s *Store) setDurable(operation string, key, value []byte, needed uint64) error {
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(key, value, nil); err != nil {
+		return s.writeError(err, needed)
+	}
+	return s.commitDurable(operation, batch, needed, nil)
+}
+
+func (s *Store) deleteDurable(operation string, key []byte) error {
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Delete(key, nil); err != nil {
+		return s.writeError(err, uint64(batch.Len()))
+	}
+	return s.commitDurable(operation, batch, 0, nil)
+}
+
+// PersistenceError retains the first uncertain commit until the store is reopened.
+func (s *Store) PersistenceError() error {
+	if err := s.activationErr.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 // The store lock excludes publication and rotation while appends are owned
@@ -671,7 +715,7 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 }
 
 func (s *Store) stage(b *block.Block, raw []byte, parent, next *state.View, complete bool) error {
-	return s.stageWith(b, raw, parent, next, complete, (*pebble.Batch).Commit)
+	return s.stageWith(b, raw, parent, next, complete, nil)
 }
 
 func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, complete bool, commit func(*pebble.Batch, *pebble.WriteOptions) error) (result error) {
@@ -715,7 +759,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	if !intent && !fresh && r.Body.Length != 0 && (parent == nil || len(r.Undo) != 0) {
 		if complete {
 			if err = s.dropLocal(b.Hash); err != nil {
-				return s.quarantine(err)
+				return err
 			}
 		}
 		return nil
@@ -808,11 +852,11 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	// Quarantine rather than removing possibly published data.
 	commitAttempted = true
 	start := time.Now()
-	err = commit(batch, pebble.Sync)
+	err = s.commitDurable("publish record", batch, required, commit)
 	s.persistence.Record += time.Since(start)
 	s.persistence.Records++
 	if err != nil {
-		return s.quarantine(fmt.Errorf("publish record: %w", s.writeError(err, required)))
+		return err
 	}
 	start = time.Now()
 	if intent {
@@ -861,8 +905,8 @@ func (s *Store) Resolve(id Hash) error {
 	if s.intents[id] == 0 {
 		return nil
 	}
-	if err := s.db.Delete(key('J', id), pebble.Sync); err != nil {
-		return s.quarantine(err)
+	if err := s.deleteDurable("resolve intent", key('J', id)); err != nil {
+		return err
 	}
 	delete(s.intents, id)
 	if s.cursor != nil && s.historyRefs[id] == 0 {

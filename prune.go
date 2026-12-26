@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/pebble/v2"
-
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/config"
 	"galben.org/node/internal/storage/blockfile"
@@ -157,6 +155,9 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 		return true, s.measureSpace()
 	}
 	s.cursor = nil
+	if errors.Is(c.err, ErrUncertain) {
+		return false, c.err
+	}
 	if errors.Is(c.err, blockfile.ErrSpace) {
 		// A change during a suspended scan can expose another reclaimable file.
 		if c.revision != s.PruneRevision() {
@@ -450,7 +451,7 @@ func (s *Store) drop(id Hash) error {
 	if err = b.Set(key('B', id), encoded, nil); err != nil {
 		return err
 	}
-	if err = b.Commit(pebble.Sync); err != nil {
+	if err = s.commitDurable("prune record", b, 0, nil); err != nil {
 		return err
 	}
 	if _, side := s.alternatives[id]; !side {
@@ -503,7 +504,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 	if len(s.dirty) != 0 {
 		freed := s.stats.SegmentsFreed
 		err := s.compact(b)
-		if err != nil && !errors.Is(err, blockfile.ErrSpace) {
+		if err != nil && (errors.Is(err, ErrUncertain) || !errors.Is(err, blockfile.ErrSpace)) {
 			return err
 		}
 		if !s.volume.low {
@@ -631,7 +632,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 		}
 	}
 	err := s.compact(b)
-	if s.volume.low && s.volume.free > start && errors.Is(err, blockfile.ErrSpace) {
+	if s.volume.low && s.volume.free > start && !errors.Is(err, ErrUncertain) && errors.Is(err, blockfile.ErrSpace) {
 		return nil
 	}
 	if err == nil && s.volume.low && s.volume.free <= start {
@@ -795,8 +796,13 @@ func (s *Store) relocateRecord(id Hash, r *Record, seg segment, f *blockfile.Fil
 	if err != nil {
 		return err
 	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err = batch.Set(key('B', id), encoded, nil); err != nil {
+		return s.writeError(err, uint64(batch.Len()))
+	}
 	commitAttempted = true
-	return s.db.Set(key('B', id), encoded, pebble.Sync)
+	return s.commitDurable("relocate record", batch, 0, nil)
 }
 
 // Earliest returns the beginning of the continuous, locally available suffix.

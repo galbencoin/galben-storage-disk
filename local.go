@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/cockroachdb/pebble/v2"
-
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/chain"
 	"galben.org/node/internal/state"
@@ -133,8 +131,8 @@ func (s *Store) SaveLocal(id Hash, order uint64, raw []byte) (uint64, error) {
 		return 0, err
 	}
 	value := append(binary.BigEndian.AppendUint64(nil, order), raw...)
-	if err = s.db.Set(key('L', id), value, pebble.Sync); err != nil {
-		return 0, s.writeError(err, needed)
+	if err = s.setDurable("save local candidate", key('L', id), value, needed); err != nil {
+		return 0, err
 	}
 	s.trackLocal(c)
 	return order, nil
@@ -194,7 +192,7 @@ func (s *Store) dropLocal(id Hash) error {
 	if _, ok := s.locals[id]; !ok {
 		return nil
 	}
-	if err := s.db.Delete(key('L', id), pebble.Sync); err != nil {
+	if err := s.deleteDurable("drop local candidate", key('L', id)); err != nil {
 		return err
 	}
 	s.forgetLocal(id)

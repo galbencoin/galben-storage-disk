@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -218,6 +219,168 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 			check(t, must(reopened.Restore()).Audit())
 		})
 	}
+	for _, operation := range []string{"save local", "drop local", "resolve intent", "prune record", "relocate record"} {
+		for _, visible := range []bool{false, true} {
+			for _, failure := range []error{syscall.EIO, syscall.ENOSPC} {
+				name := "durable failure/" + operation + "/" + failure.Error()
+				if visible {
+					name += "/committed"
+				} else {
+					name += "/not committed"
+				}
+				t.Run(name, func(t *testing.T) {
+					cfg := c
+					cfg.DataDir = t.TempDir()
+					cfg.MinFreeDiskGiB = 1
+					store := must(Open(cfg, net))
+					defer store.Close()
+					free := uint64(2 * config.GiB)
+					store.available = func(string) (uint64, error) { return free, nil }
+					check(t, store.Save(g, nil, views[0]))
+					check(t, store.Activate(Hash{}, views[0]))
+					height := 0
+					if operation == "prune record" || operation == "relocate record" {
+						height = 2
+					}
+					for i := range height {
+						frame := must(DecodeFrame(frames[i]))
+						check(t, store.StageFrame(frame, views[i], views[i+1], true))
+						check(t, store.Activate(views[i].Tip(), views[i+1]))
+					}
+					switch operation {
+					case "drop local":
+						must(store.SaveLocal(ids[0], 1, frames[0]))
+					case "resolve intent":
+						check(t, store.StageFrame(must(DecodeFrame(frames[0])), views[0], views[1], true))
+					case "relocate record":
+						check(t, store.drop(ids[0]))
+						// Force emergency compaction without violating the reserve.
+						free = store.reserve() + config.MiB
+						store.requestSpace(1)
+					}
+					localsBefore, pendingBefore := len(store.LocalCandidates()), len(store.Pending())
+					usageBefore := store.used
+					var old Record
+					var undo []byte
+					if height != 0 {
+						old = must(store.Record(ids[1]))
+						undo = must(store.Undo(ids[1]))
+					}
+					calls := 0
+					store.commit = func(batch *pebble.Batch, opts *pebble.WriteOptions) error {
+						calls++
+						if !opts.Sync {
+							t.Fatal("unsynced write")
+						}
+						if visible {
+							check(t, batch.Commit(opts))
+						}
+						return failure
+					}
+					var err error
+					switch operation {
+					case "save local":
+						_, err = store.SaveLocal(ids[0], 1, frames[0])
+					case "drop local":
+						err = store.DropLocal(ids[0])
+					case "resolve intent":
+						err = store.Resolve(ids[0])
+					case "prune record", "relocate record":
+						limit := uint64(1)
+						if operation == "relocate record" {
+							limit = cfg.PruneGiB * config.GiB
+						}
+						for more := true; more && err == nil; {
+							more, err = store.pruneStep(limit, true)
+							if errors.Is(err, ErrUncertain) && more {
+								t.Fatal("uncertain pruning requested another step")
+							}
+						}
+					}
+					if calls != 1 || !errors.Is(err, ErrUncertain) || !errors.Is(err, failure) || errors.Is(err, blockfile.ErrSpace) != (failure == syscall.ENOSPC) {
+						t.Fatal("missing durable failure classification", calls, err)
+					}
+					if store.used != usageBefore || len(store.LocalCandidates()) != localsBefore || len(store.Pending()) != pendingBefore || store.PruneStats().ReferencesMoved != 0 || store.PruneStats().BlocksRemoved != 0 {
+						t.Fatal("unconfirmed write published in-memory state")
+					}
+					if height != 0 {
+						if !bytes.Equal(must(store.files.Read(old.Body)), frames[1]) {
+							t.Fatal("source body removed before confirmed commit")
+						}
+						for _, ref := range old.Undo {
+							must(store.undo.Read(ref))
+						}
+					}
+					if !errors.Is(store.PersistenceError(), failure) || !errors.Is(store.DropLocal(ids[0]), ErrClosed) || !errors.Is(store.Resolve(ids[0]), ErrClosed) || !errors.Is(store.Prune(nil), ErrClosed) || !errors.Is(store.Activate(views[height].Tip(), views[height]), failure) {
+						t.Fatal("quarantined store accepted work or lost diagnosis")
+					}
+					if !errors.Is(store.Close(), failure) {
+						t.Fatal("lost persistence error on close")
+					}
+					reopened := must(Open(cfg, net))
+					defer reopened.Close()
+					if reopened.PersistenceError() != nil || must(reopened.Restore()).Tip() != views[height].Tip() {
+						t.Fatal("incorrect restored state")
+					}
+					switch operation {
+					case "save local", "drop local":
+						present := visible == (operation == "save local")
+						if (len(reopened.LocalCandidates()) == 1) != present {
+							t.Fatal("incorrect local recovery")
+						}
+						if present && !bytes.Equal(must(reopened.LocalFrame(ids[0])), frames[0]) {
+							t.Fatal("changed local frame")
+						}
+					case "resolve intent":
+						if (len(reopened.Pending()) == 0) != visible {
+							t.Fatal("incorrect resolved intent")
+						}
+					case "relocate record":
+						r := must(reopened.Record(ids[1]))
+						if bytes.Equal(must(r.encode()), must(old.encode())) == visible {
+							t.Fatal("incorrect recovered reference switch")
+						}
+					case "prune record":
+						r := must(reopened.Record(ids[0]))
+						if (r.Body.Length == 0) != visible {
+							t.Fatal("incorrect recovered prune")
+						}
+						if !visible && !bytes.Equal(must(reopened.Block(ids[0])), frames[0]) {
+							t.Fatal("uncommitted prune lost body")
+						}
+					}
+					if height != 0 && (!bytes.Equal(must(reopened.Block(ids[1])), frames[1]) || !bytes.Equal(must(reopened.Undo(ids[1])), undo)) {
+						t.Fatal("recovery lost protected record")
+					}
+					check(t, must(reopened.Restore()).Audit())
+				})
+			}
+		}
+	}
+	t.Run("local preflight failure", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB = 1
+		free := uint64(2 * config.GiB)
+		store := openVolume(t, 0, cfg, func(string) (uint64, error) { return free, nil }, false)
+		store.commit = func(batch *pebble.Batch, opts *pebble.WriteOptions) error {
+			t.Fatal("rejected write reached commit")
+			return nil
+		}
+		free = store.reserve()
+		if _, err := store.SaveLocal(ids[0], 1, frames[0]); !errors.Is(err, blockfile.ErrSpace) || errors.Is(err, ErrUncertain) || store.PersistenceError() != nil {
+			t.Fatal("recoverable space rejection quarantined store", err)
+		}
+		store.available = func(string) (uint64, error) { return 0, syscall.EIO }
+		if _, err := store.SaveLocal(ids[0], 1, frames[0]); !errors.Is(err, syscall.EIO) || errors.Is(err, ErrUncertain) || store.PersistenceError() != nil {
+			t.Fatal("pre-commit measurement error quarantined store", err)
+		}
+		store.commit = nil
+		free = 2 * config.GiB
+		store.available = func(string) (uint64, error) { return free, nil }
+		must(store.SaveLocal(ids[0], 1, frames[0]))
+		check(t, store.DropLocal(ids[0]))
+		check(t, must(store.Restore()).Audit())
+	})
 	t.Run("movement coverage", func(t *testing.T) {
 		store := openHistory(t, 4)
 		_, cursor, err := store.MovementsPage(pay, nil, 1)

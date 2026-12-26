@@ -16,7 +16,7 @@ import (
 
 func (s *Store) commitBuild(batch *pebble.Batch) error {
 	start := time.Now()
-	err := batch.Commit(pebble.Sync)
+	err := s.commitDurable("build generation", batch, 0, nil)
 	s.persistence.Build += time.Since(start)
 	s.persistence.Builds++
 	return err
@@ -31,7 +31,7 @@ func (s *Store) discard(g byte) error {
 		}
 	}
 	if err := s.commitBuild(b); err != nil {
-		return s.quarantine(err)
+		return err
 	}
 	return nil
 }
@@ -40,10 +40,14 @@ func (s *Store) discard(g byte) error {
 // handle under mu so all users see a closed store until the owner drains
 // in-flight work and closes the actual database.
 func (s *Store) quarantine(err error) error {
-	s.activationErr = fmt.Errorf("%w: %w", ErrUncertain, err)
+	if err := s.PersistenceError(); err != nil {
+		return err
+	}
+	failure := fmt.Errorf("%w: %w", ErrUncertain, err)
 	s.quarantined, s.db = s.db, nil
-	log.Printf("storage %s: %v", s.root, s.activationErr)
-	return s.activationErr
+	s.activationErr.Store(&failure)
+	log.Printf("storage %s: %v", s.root, failure)
+	return failure
 }
 
 func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
@@ -58,14 +62,14 @@ func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
 // separate generation in bounded batches. "current" is the commit record:
 // recovery discards the other generation on either side of the atomic switch.
 func (s *Store) Activate(previous Hash, v *state.View) error {
-	return s.activate(previous, v, (*pebble.Batch).Commit)
+	return s.activate(previous, v, nil)
 }
 
 func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch, *pebble.WriteOptions) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.activationErr != nil {
-		return s.activationErr
+	if err := s.PersistenceError(); err != nil {
+		return err
 	}
 	if s.db == nil {
 		return ErrClosed
@@ -139,7 +143,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 				return e
 			}
 			if e := s.commitBuild(batch); e != nil {
-				return s.quarantine(s.writeError(e, uint64(batch.Len())))
+				return e
 			}
 			batch.Close()
 			batch = s.db.NewBatch()
@@ -191,11 +195,11 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	}
 	size := uint64(batch.Len())
 	start := time.Now()
-	err = commit(batch, pebble.Sync)
+	err = s.commitDurable("activate tip", batch, size, commit)
 	s.persistence.Activation += time.Since(start)
 	s.persistence.Activations++
 	if err != nil {
-		return s.quarantine(s.writeError(err, size))
+		return err
 	}
 	start = time.Now()
 	s.recovered = nil
@@ -234,8 +238,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 func (s *Store) Restore() (*state.View, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.activationErr != nil {
-		return nil, s.activationErr
+	if err := s.PersistenceError(); err != nil {
+		return nil, err
 	}
 	if s.recovered != nil {
 		v := s.recovered
