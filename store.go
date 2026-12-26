@@ -129,7 +129,7 @@ type Store struct {
 	intents                   map[Hash]uint64
 	historyRefs               map[Hash]int
 	locals                    map[Hash]LocalCandidate
-	localBytes                uint64
+	localBytes, localRevision uint64
 }
 
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }

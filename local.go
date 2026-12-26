@@ -70,6 +70,7 @@ func (s *Store) checkLocal(size uint64) error {
 
 func (s *Store) trackLocal(c LocalCandidate) {
 	s.locals[c.ID] = c
+	s.localRevision++
 	s.localBytes += c.size
 	s.retainHistory(c.Parent)
 }
@@ -77,6 +78,7 @@ func (s *Store) trackLocal(c LocalCandidate) {
 func (s *Store) forgetLocal(id Hash) {
 	if c, ok := s.locals[id]; ok {
 		delete(s.locals, id)
+		s.localRevision++
 		s.localBytes -= c.size
 		s.releaseHistory(c.Parent)
 	}
@@ -141,6 +143,21 @@ func (s *Store) SaveLocal(id Hash, order uint64, raw []byte) (uint64, error) {
 func (s *Store) LocalCandidates() []LocalCandidate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.localCandidates()
+}
+
+// LocalCandidatesSince returns a consistent revision and metadata snapshot.
+// No allocation or enumeration is needed when the caller is up to date.
+func (s *Store) LocalCandidatesSince(revision uint64) (uint64, []LocalCandidate) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if revision == s.localRevision {
+		return revision, nil
+	}
+	return s.localRevision, s.localCandidates()
+}
+
+func (s *Store) localCandidates() []LocalCandidate {
 	out := make([]LocalCandidate, 0, len(s.locals))
 	for _, c := range s.locals {
 		out = append(out, c)
