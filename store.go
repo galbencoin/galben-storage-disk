@@ -117,6 +117,7 @@ type Store struct {
 	cfg                       config.Config
 	net                       protocol.NetworkConfig
 	files, undo               *blockfile.Files
+	appendRollback            *appendCheckpoint
 	generation                byte
 	tip                       Hash
 	initialized               bool
@@ -589,6 +590,42 @@ func (s *Store) writeError(err error, needed uint64) error {
 	return err
 }
 
+// The store lock excludes publication and rotation while appends are owned
+// by a single record. If cleanup fails, retain the checkpoint and retry it
+// before any subsequent append or pruning pass.
+type appendCheckpoint struct {
+	body, undo                blockfile.Checkpoint
+	segmentKnown, segmentSide bool
+}
+
+func (s *Store) checkpointAppends() appendCheckpoint {
+	return appendCheckpoint{s.files.Checkpoint(), s.undo.Checkpoint(), s.segmentKnown, s.segmentSide}
+}
+
+func (s *Store) abortAppends(c appendCheckpoint) error {
+	s.appendRollback = &c
+	err := s.retryAppendRollback()
+	if err != nil {
+		// Wake maintenance only for unfinished cleanup. Repeated failures
+		// with no actual space gain must not keep a prune pass spinning.
+		s.revision.Add(1)
+	}
+	return err
+}
+
+func (s *Store) retryAppendRollback() error {
+	c := s.appendRollback
+	if c == nil {
+		return nil
+	}
+	if err := errors.Join(s.files.Rollback(c.body), s.undo.Rollback(c.undo)); err != nil {
+		return fmt.Errorf("rollback unpublished appends: %w", err)
+	}
+	s.segmentKnown, s.segmentSide = c.segmentKnown, c.segmentSide
+	s.appendRollback = nil
+	return nil
+}
+
 // Frame binds an immutable wire snapshot to its decoding. No caller can
 // supply a different body for indexing or replace the bytes before append.
 type Frame struct {
@@ -637,11 +674,14 @@ func (s *Store) stage(b *block.Block, raw []byte, parent, next *state.View, comp
 	return s.stageWith(b, raw, parent, next, complete, (*pebble.Batch).Commit)
 }
 
-func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, complete bool, commit func(*pebble.Batch, *pebble.WriteOptions) error) error {
+func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, complete bool, commit func(*pebble.Batch, *pebble.WriteOptions) error) (result error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return ErrClosed
+	}
+	if err := s.retryAppendRollback(); err != nil {
+		return err
 	}
 	if b == nil || next == nil || next.Config() != s.net || next.Tip() != b.Hash {
 		return ErrNetwork
@@ -711,7 +751,14 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	if err = s.checkSpace(required); err != nil {
 		return err
 	}
+	commitAttempted := false
 	if r.Body.Length == 0 || parent != nil && len(r.Undo) == 0 {
+		c := s.checkpointAppends()
+		defer func() {
+			if result != nil && !commitAttempted {
+				result = errors.Join(result, s.abortAppends(c))
+			}
+		}()
 		side := b.Header.PreviousBlockHash != s.tip
 		if !s.segmentKnown || side != s.segmentSide || b.Header.Height == 0 {
 			s.files.Rotate()
@@ -757,6 +804,9 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	if err = s.checkSpace(uint64(batch.Len())); err != nil {
 		return s.writeError(err, required)
 	}
+	// Once Pebble is called, the references may be durable even on error.
+	// Quarantine rather than removing possibly published data.
+	commitAttempted = true
 	start := time.Now()
 	err = commit(batch, pebble.Sync)
 	s.persistence.Record += time.Since(start)

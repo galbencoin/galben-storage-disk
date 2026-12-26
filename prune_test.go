@@ -494,6 +494,192 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		check(t, store.Activate(views[3].Tip(), views[4]))
 		check(t, must(store.Restore()).Audit())
 	})
+	for _, cut := range []string{"undo", "before commit"} {
+		for _, rotate := range []bool{false, true} {
+			name := "incomplete append/" + cut
+			if rotate {
+				name += "/rotated"
+			}
+			t.Run(name, func(t *testing.T) {
+				cfg := c
+				cfg.MinFreeDiskGiB = 1
+				free := uint64(2 * config.GiB)
+				store := openVolume(t, 2, cfg, func(string) (uint64, error) { return free, nil }, false)
+				if rotate {
+					store.files.Rotate()
+					store.undo.Rotate()
+				}
+				inventory := func(dir string) map[string]int64 {
+					out := make(map[string]int64)
+					for _, entry := range must(os.ReadDir(filepath.Join(store.root, dir))) {
+						out[entry.Name()] = must(entry.Info()).Size()
+					}
+					return out
+				}
+				bodyBefore, undoBefore := inventory("blocks"), inventory("undo")
+				usageBefore := must(store.Usage())
+				indexBefore := indexSnapshot(t, store)
+				frame := must(DecodeFrame(frames[2]))
+				for range 3 {
+					rootChecks := 0
+					injected := false
+					store.available = func(path string) (uint64, error) {
+						if path == store.root {
+							rootChecks++
+						}
+						if cut == "undo" && filepath.Base(path) == "undo" || cut == "before commit" && path == store.root && rootChecks == 2 {
+							injected = true
+							if maps.Equal(inventory("blocks"), bodyBefore) {
+								t.Fatal("body was not appended before injection")
+							}
+							if (cut == "before commit") == maps.Equal(inventory("undo"), undoBefore) {
+								t.Fatal("unexpected undo append state")
+							}
+							return store.reserve(), nil
+						}
+						return free, nil
+					}
+					err := store.StageFrame(frame, views[2], views[3], true)
+					store.available = func(string) (uint64, error) { return free, nil }
+					if !injected || !errors.Is(err, blockfile.ErrSpace) || errors.Is(err, ErrUncertain) {
+						t.Fatal("expected a pre-commit space failure", err)
+					}
+					if !maps.Equal(inventory("blocks"), bodyBefore) || !maps.Equal(inventory("undo"), undoBefore) {
+						t.Fatal("unpublished bytes survived failed append")
+					}
+					usage := must(store.Usage())
+					if usage.SegmentBytes != usageBefore.SegmentBytes || usage.LiveBytes != usageBefore.LiveBytes || !maps.Equal(indexSnapshot(t, store), indexBefore) {
+						t.Fatal("failed write changed durable usage or indexes")
+					}
+					if _, err := store.Record(ids[2]); !errors.Is(err, ErrMissing) || len(store.Pending()) != 0 || must(store.Restore()).Tip() != views[2].Tip() {
+						t.Fatal("failed write published a record, intent or tip", err)
+					}
+					for i := range 2 {
+						if !bytes.Equal(must(store.Block(ids[i])), frames[i]) || len(must(store.Undo(ids[i]))) == 0 {
+							t.Fatal("rollback damaged published history")
+						}
+					}
+				}
+				check(t, store.Prune(nil))
+				if store.volume.low || store.PruneStats().BlocksRemoved != 0 {
+					t.Fatal("unpublished data caused unnecessary historical pruning")
+				}
+				check(t, store.StageFrame(frame, views[2], views[3], true))
+				check(t, store.Activate(views[2].Tip(), views[3]))
+				if !bytes.Equal(must(store.Block(ids[2])), frames[2]) || must(store.Restore()).Tip() != views[3].Tip() {
+					t.Fatal("write did not recover without reopening")
+				}
+				check(t, must(store.Restore()).Audit())
+			})
+		}
+	}
+	t.Run("retry incomplete cleanup", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB = 1
+		free := uint64(2 * config.GiB)
+		store := openVolume(t, 2, cfg, func(string) (uint64, error) { return free, nil }, false)
+		store.files.Rotate()
+		store.undo.Rotate()
+		dir := filepath.Join(store.root, "blocks")
+		entries := must(os.ReadDir(dir))
+		known := make(map[string]bool)
+		for _, entry := range entries {
+			known[entry.Name()] = true
+		}
+		before := must(store.Usage())
+		frame := must(DecodeFrame(frames[2]))
+		var obstacle string
+		backup := filepath.Join(t.TempDir(), "unpublished")
+		store.available = func(path string) (uint64, error) {
+			if filepath.Base(path) == "undo" {
+				for _, entry := range must(os.ReadDir(dir)) {
+					if !known[entry.Name()] {
+						obstacle = filepath.Join(dir, entry.Name())
+						break
+					}
+				}
+				if obstacle == "" {
+					t.Fatal("no new body segment")
+				}
+				// Temporarily prevent unlinking of the unpublished segment.
+				check(t, os.Rename(obstacle, backup))
+				check(t, os.Mkdir(obstacle, 0700))
+				check(t, os.WriteFile(filepath.Join(obstacle, "busy"), []byte{1}, 0600))
+				return store.reserve(), nil
+			}
+			return free, nil
+		}
+		if err := store.StageFrame(frame, views[2], views[3], true); !errors.Is(err, blockfile.ErrSpace) || store.appendRollback == nil {
+			t.Fatal("failed cleanup was not retained", err)
+		}
+		store.available = func(string) (uint64, error) { return free, nil }
+		if err := store.StageFrame(frame, views[2], views[3], true); err == nil || store.appendRollback == nil {
+			t.Fatal("write bypassed pending cleanup", err)
+		}
+		if _, err := store.Record(ids[2]); !errors.Is(err, ErrMissing) || len(store.Pending()) != 0 {
+			t.Fatal("published during pending cleanup", err)
+		}
+		check(t, os.RemoveAll(obstacle))
+		check(t, os.Rename(backup, obstacle))
+		check(t, store.Prune(nil))
+		if store.appendRollback != nil || must(store.Usage()).SegmentBytes != before.SegmentBytes || store.PruneStats().BlocksRemoved != 0 {
+			t.Fatal("maintenance did not reclaim the unpublished tail")
+		}
+		check(t, store.StageFrame(frame, views[2], views[3], true))
+		check(t, store.Activate(views[2].Tip(), views[3]))
+		check(t, must(store.Restore()).Audit())
+	})
+	t.Run("incomplete compaction", func(t *testing.T) {
+		cfg := c
+		cfg.MinFreeDiskGiB = 1
+		free := uint64(2 * config.GiB)
+		store := openVolume(t, 2, cfg, func(string) (uint64, error) { return free, nil }, false)
+		id := ids[1]
+		r := must(store.Record(id))
+		data := must(store.Undo(id))
+		oldSize := r.Size()
+		// Represent a valid undo as two fragments in one mixed segment.
+		mid := len(data) / 2
+		r.Undo = []blockfile.Ref{must(store.undo.Append(data[:mid])), must(store.undo.Append(data[mid:]))}
+		if r.Undo[0].File != r.Undo[1].File {
+			t.Fatal("fixture did not use one segment")
+		}
+		check(t, store.db.Set(append([]byte{'B'}, id[:]...), must(r.encode()), pebble.Sync))
+		store.track(id, r)
+		store.used += r.Size() - oldSize
+		check(t, store.drop(ids[0]))
+		store.files.Rotate()
+		store.undo.Rotate()
+		store.segmentKnown = false
+		before := must(store.Usage())
+		attempts := 0
+		store.available = func(path string) (uint64, error) {
+			if filepath.Base(path) == "undo" {
+				attempts++
+				if attempts == 2 {
+					return store.reserve(), nil
+				}
+			}
+			return free, nil
+		}
+		// Exercise the per-record relocation unit under its normal lock.
+		relocating := must(store.Record(id))
+		store.mu.Lock()
+		err := store.relocateRecord(id, &relocating, segment{true, r.Undo[0].File}, store.undo)
+		store.mu.Unlock()
+		store.available = func(string) (uint64, error) { return free, nil }
+		if !errors.Is(err, blockfile.ErrSpace) || attempts != 2 || must(store.Usage()).SegmentBytes != before.SegmentBytes {
+			t.Fatal("partial relocation retained unreferenced bytes", err)
+		}
+		if !bytes.Equal(must(store.Undo(id)), data) || !bytes.Equal(must(store.Block(id)), frames[1]) {
+			t.Fatal("relocation damaged published record")
+		}
+		check(t, store.Prune(nil))
+		if len(store.dirty) != 0 || !bytes.Equal(must(store.Undo(id)), data) {
+			t.Fatal("compaction did not resume")
+		}
+		check(t, must(store.Restore()).Audit())
+	})
 	t.Run("archive mode", func(t *testing.T) {
 		cfg := c
 		cfg.MinFreeDiskGiB, cfg.PruneGiB = 1, 0

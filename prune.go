@@ -123,6 +123,9 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	if s.db == nil {
 		return false, ErrClosed
 	}
+	if err := s.retryAppendRollback(); err != nil {
+		return false, err
+	}
 	if !s.initialized {
 		return false, nil
 	}
@@ -736,32 +739,7 @@ func (s *Store) compact(b *pruneBudget) error {
 			if err != nil {
 				return err
 			}
-			move := func(ref *blockfile.Ref) error {
-				data, e := f.Read(*ref)
-				if e != nil {
-					return e
-				}
-				*ref, e = f.Append(data)
-				return e
-			}
-			if seg.undo {
-				for i, u := range r.Undo {
-					if u.File == seg.file {
-						if err = move(&r.Undo[i]); err != nil {
-							return err
-						}
-					}
-				}
-			} else if r.Body.File != seg.file {
-				return blockfile.ErrCorrupt
-			} else if err = move(&r.Body); err != nil {
-				return err
-			}
-			encoded, err := r.encode()
-			if err != nil {
-				return err
-			}
-			if err = s.db.Set(key('B', id), encoded, pebble.Sync); err != nil {
+			if err = s.relocateRecord(id, &r, seg, f); err != nil {
 				return err
 			}
 			job.size -= segmentBytes(s.live[id], seg)
@@ -780,6 +758,45 @@ func (s *Store) compact(b *pruneBudget) error {
 		}
 	}
 	return nil
+}
+
+// Relocation may append several undo fragments before switching references.
+// Only failures known to precede the reference write can be rolled back.
+func (s *Store) relocateRecord(id Hash, r *Record, seg segment, f *blockfile.Files) (result error) {
+	c := s.checkpointAppends()
+	commitAttempted := false
+	defer func() {
+		if result != nil && !commitAttempted {
+			result = errors.Join(result, s.abortAppends(c))
+		}
+	}()
+	move := func(ref *blockfile.Ref) error {
+		data, err := f.Read(*ref)
+		if err != nil {
+			return err
+		}
+		*ref, err = f.Append(data)
+		return s.writeError(err, uint64(len(data))+blockfile.HeaderSize)
+	}
+	if seg.undo {
+		for i, u := range r.Undo {
+			if u.File == seg.file {
+				if err := move(&r.Undo[i]); err != nil {
+					return err
+				}
+			}
+		}
+	} else if r.Body.File != seg.file {
+		return blockfile.ErrCorrupt
+	} else if err := move(&r.Body); err != nil {
+		return err
+	}
+	encoded, err := r.encode()
+	if err != nil {
+		return err
+	}
+	commitAttempted = true
+	return s.db.Set(key('B', id), encoded, pebble.Sync)
 }
 
 // Earliest returns the beginning of the continuous, locally available suffix.
