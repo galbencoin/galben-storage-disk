@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/cockroachdb/pebble/v2"
 
 	"galben.org/node/internal/block"
+	"galben.org/node/internal/chain"
 	"galben.org/node/internal/state"
 	"galben.org/node/internal/storage/blockfile"
 )
@@ -16,9 +18,10 @@ import (
 // L || block hash -> big-endian uint64 arrival order || signed wire frame.
 // The header already contains the parent. Only metadata stays in memory.
 type LocalCandidate struct {
-	ID, Parent Hash
-	Order      uint64
-	size       uint64
+	ID, Parent        Hash
+	Order, Activation uint64
+	Work              [80]byte
+	size              uint64
 }
 
 func localCandidate(id Hash, order uint64, raw []byte) (LocalCandidate, error) {
@@ -33,13 +36,34 @@ func localCandidate(id Hash, order uint64, raw []byte) (LocalCandidate, error) {
 	if err != nil || hash != id || Hash(raw[:block.HashSize]) != id || h.Height == 0 {
 		return LocalCandidate{}, block.ErrHash
 	}
-	return LocalCandidate{id, h.PreviousBlockHash, order, uint64(len(raw))}, nil
+	work, err := chain.BlockWork(h.Height, h.PowTarget)
+	if err != nil {
+		return LocalCandidate{}, err
+	}
+	c := LocalCandidate{ID: id, Parent: h.PreviousBlockHash, Order: order, Activation: h.ActivationTimestamp, size: uint64(len(raw))}
+	work.FillBytes(c.Work[:])
+	return c, nil
+}
+
+var ErrLocalCapacity = errors.New("local candidate storage limit reached")
+
+func (c LocalCandidate) Size() uint64 { return c.size }
+
+// LocalLimitError reports inherited excess, not a full but valid budget.
+func (s *Store) LocalLimitError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	limits := s.cfg.Validation
+	if len(s.locals) > limits.MaxPendingBlocks || s.localBytes > limits.MaxPendingBlocksMemory {
+		return fmt.Errorf("%w: %d/%d candidates, %d/%d bytes", ErrLocalCapacity, len(s.locals), limits.MaxPendingBlocks, s.localBytes, limits.MaxPendingBlocksMemory)
+	}
+	return nil
 }
 
 func (s *Store) checkLocal(size uint64) error {
 	limits := s.cfg.Validation
-	if len(s.locals) >= limits.MaxPendingBlocks || size > limits.MaxPendingBlocksMemory-s.localBytes {
-		return errors.New("local candidate storage limit reached")
+	if len(s.locals) >= limits.MaxPendingBlocks || s.localBytes > limits.MaxPendingBlocksMemory || size > limits.MaxPendingBlocksMemory-s.localBytes {
+		return ErrLocalCapacity
 	}
 	return nil
 }
@@ -68,9 +92,7 @@ func (s *Store) loadLocals() error {
 		if err != nil || !s.initialized {
 			return blockfile.ErrCorrupt
 		}
-		if err := s.checkLocal(c.size); err != nil {
-			return err
-		}
+		// Existing records remain valid after the admission limits change.
 		s.trackLocal(c)
 		return nil
 	})
