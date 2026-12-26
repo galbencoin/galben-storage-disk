@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -98,6 +99,7 @@ func (s *Store) PersistenceStats() PersistenceStats {
 }
 
 type Store struct {
+	logger                    *slog.Logger
 	persistence               PersistenceStats
 	available                 func(string) (uint64, error)
 	commit                    func(*pebble.Batch, *pebble.WriteOptions) error
@@ -261,10 +263,17 @@ func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
 }
 
 func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
+	return OpenWithLogger(c, net, nil)
+}
+
+func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Logger) (*Store, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
 	if err := net.Validate(); err != nil {
+		return nil, err
+	}
+	if err := block.ValidateRules(block.RulesFor(net)); err != nil {
 		return nil, err
 	}
 	root := c.Directory(net.Mode)
@@ -275,11 +284,16 @@ func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 	}
 	cache := pebble.NewCache(int64(c.DBCacheMiB * config.MiB))
 	defer cache.Unref()
-	db, err := pebble.Open(filepath.Join(root, "database"), &pebble.Options{Cache: cache})
+	options := &pebble.Options{Cache: cache}
+	if logger != nil {
+		logger = logger.With("component", "storage")
+		options.Logger = pebbleLogger{logger}
+	}
+	db, err := pebble.Open(filepath.Join(root, "database"), options)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{available: blockfile.Available, intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
+	s := &Store{logger: logger, available: blockfile.Available, intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
 	if err = s.recover(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
@@ -289,8 +303,11 @@ func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 func (s *Store) recover() error {
 	var fingerprint bytes.Buffer
 	fingerprint.WriteString("GLB5:2")
-	if err := binary.Write(&fingerprint, binary.BigEndian, s.net); err != nil {
-		return err
+	// Preserve the exact GLB5:2 layout. Runtime block rules are never persisted.
+	for _, field := range []any{s.net.Mode, s.net.ChainID, s.net.GenesisBlockHash, s.net.Consensus} {
+		if err := binary.Write(&fingerprint, binary.BigEndian, field); err != nil {
+			return err
+		}
 	}
 	legacy := false
 	stored, err := s.get([]byte("network"))
@@ -678,11 +695,15 @@ type Frame struct {
 }
 
 func DecodeFrame(raw []byte) (*Frame, error) {
+	return DecodeFrameWithRules(raw, block.DefaultRules())
+}
+
+func DecodeFrameWithRules(raw []byte, rules block.Rules) (*Frame, error) {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return nil, block.ErrFormat
 	}
 	f := &Frame{raw: bytes.Clone(raw)}
-	if err := f.b.UnmarshalBinary(f.raw); err != nil {
+	if err := f.b.UnmarshalWithRules(f.raw, rules); err != nil {
 		return nil, err
 	}
 	return f, nil
@@ -732,7 +753,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	}
 	if raw == nil {
 		var err error
-		raw, err = b.MarshalBinary()
+		raw, err = b.MarshalWithRules(block.RulesFor(s.net))
 		if err != nil {
 			return err
 		}

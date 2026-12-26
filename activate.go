@@ -46,7 +46,11 @@ func (s *Store) quarantine(err error) error {
 	failure := fmt.Errorf("%w: %w", ErrUncertain, err)
 	s.quarantined, s.db = s.db, nil
 	s.activationErr.Store(&failure)
-	log.Printf("storage %s: %v", s.root, failure)
+	if s.logger != nil {
+		s.logger.Error("Storage quarantined after uncertain persistence")
+	} else {
+		log.Printf("storage %s: %v", s.root, failure)
+	}
 	return failure
 }
 

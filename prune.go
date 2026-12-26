@@ -434,7 +434,7 @@ func (s *Store) drop(id Hash) error {
 			return e
 		}
 		var body block.Block
-		if e = body.UnmarshalBinary(raw); e != nil {
+		if e = body.UnmarshalWithRules(raw, block.RulesFor(s.net)); e != nil {
 			return e
 		}
 		if e = s.index(b, &body, true); e != nil {

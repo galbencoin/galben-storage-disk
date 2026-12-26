@@ -174,7 +174,7 @@ func (s *Store) ensureIndexes() error {
 				return err
 			}
 			var b block.Block
-			if err = b.UnmarshalBinary(data); err != nil {
+			if err = b.UnmarshalWithRules(data, block.RulesFor(s.net)); err != nil {
 				return err
 			}
 			current := s.db.NewBatch()
