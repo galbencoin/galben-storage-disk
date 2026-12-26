@@ -44,7 +44,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	key := must(identity.GenerateKey())
 	id := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(id, 0, key))
-	net := must(protocol.NewTestNetwork(id, g.Hash))
+	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"}))
 	s := must(Open(c, net))
@@ -71,11 +71,11 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		return must(j.Complete(n, v, validator, key, now))
 	}
 	for i := range 5 {
-		now := uint64(i * 300)
+		now := uint64(i * block.MinimumBlockInterval)
 		raw := mine(v, key, now)
 		var b block.Block
 		check(t, b.UnmarshalBinary(raw))
-		next := validator.ValidateBlock(v, &b, now+300).View()
+		next := validator.ValidateBlock(v, &b, now+block.MinimumBlockInterval).View()
 		check(t, s.Save(&b, v, next))
 		check(t, s.Activate(v.Tip(), next))
 		ids = append(ids, next.Tip())
@@ -540,7 +540,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		store := openHistory(t, 4)
 		check(t, store.Activate(views[4].Tip(), views[2]))
 		parent := views[4]
-		now := uint64(1200)
+		now := uint64(4 * block.MinimumBlockInterval)
 		q := validator.NewPending(func() uint64 { return now })
 		q.SetHistoryProtector(store.ProtectHistory)
 		sibling := mine(parent, must(identity.GenerateKey()), now)
@@ -553,7 +553,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		if store.historyRefs[parent.Tip()] != 2 || len(store.Pending()) != 0 {
 			t.Fatal("incorrect admission count")
 		}
-		now += 300
+		now += block.MinimumBlockInterval
 		first, _, ok := q.Take(parent)
 		if !ok {
 			t.Fatal("missing first candidate")
@@ -1133,13 +1133,13 @@ func TestHistoryCrashWorker(t *testing.T) {
 	}
 	var g block.Block
 	check(t, g.UnmarshalBinary(must(os.ReadFile(filepath.Join(dir, "genesis.bin")))))
-	net := must(protocol.NewTestNetwork(block.ChainID{1}, g.Hash))
+	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
 	cfg := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"}))
 	store := must(Open(cfg, net))
 	parent := must(store.Restore())
 	frame := must(DecodeFrame(must(os.ReadFile(filepath.Join(dir, "frame.bin")))))
-	next := frame.Validate(must(validation.New(cfg.Validation)), parent, 300).View()
+	next := frame.Validate(must(validation.New(cfg.Validation)), parent, block.MinimumBlockInterval).View()
 	if next == nil {
 		t.Fatal("invalid test frame")
 	}
