@@ -9,6 +9,7 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 - Block, undo and active state persistence
 - Transaction and address movement indexes
 - Storage pruning, recovery and history protection
+- Detection and repair of damaged block data
 
 ## Layout
 
@@ -19,19 +20,44 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 | `database/` | Pebble database with headers, record references, active state and indexes |
 | `blocks/` | Serialized blocks, managed by `galben-storage-blockfile` |
 | `undo/` | Undo data, managed by `galben-storage-blockfile` |
-| `temporary/`, `pending/` | Created when the store opens. The current version does not write to them. |
+
+Earlier versions also created `temporary/` and `pending/`. Nothing uses them, so they can be deleted if they are empty.
 
 The database records the network mode, chain ID, genesis hash and difficulty parameters. Opening it with any other value returns `ErrNetwork`. Experimental block rules are not recorded, so the store cannot detect a change in them.
+
+### Database keys
+
+Integers are big-endian. The active state and height map exist in two generations, and `current` selects one of them.
+
+| Key | Content |
+| --- | --- |
+| `network` | Format version (`GLB5:2`) and network parameters |
+| `current` | Active generation, height, tip, work and monetary totals |
+| `B` + block hash | Header, accumulated work, fees and references to the body and undo data |
+| `H` or `I` + height | Active block hash, one prefix per generation |
+| `D` or `E` + state key | Active state, one prefix per generation |
+| `J` + block hash | Intent to activate a stored block |
+| `L` + block hash | Local block waiting for activation, with its arrival order |
+| `T` + transaction ID + block hash | Transaction index |
+| `A` + address + height + offset + transaction ID + block hash | Address index |
+| `indexes` | Options of the last complete index build |
+| `movementRevision` | Counter that expires address history cursors |
 
 ## Durability
 
 A block is synced to its file before the database references it. `Activate` switches the active tip in one atomic commit, for extensions and for reorganizations. If the process stops at any point, the next `Open` recovers the last complete state and removes unreferenced data.
 
-If the database cannot confirm a write, the store returns `ErrUncertain` and rejects further operations. Close it and open it again.
+A long reorganization builds the other generation and then switches `current`. A later maintenance step removes the former generation.
+
+Pebble ends the process with exit code 1 if it cannot write or sync its log, for example on a full volume. The next `Open` recovers the last complete state. If a commit returns an error instead, the store returns `ErrUncertain` and rejects further operations. Close it and open it again.
 
 ## Indexes
 
 The transaction and address indexes are optional and disabled by default. Changing either option rebuilds the indexes on the next `Open`, using the block bodies that are still available. Queries on a disabled index return `ErrIndex`.
+
+The rebuild respects `MinFreeDiskGiB`. If there is not enough space, `Open` returns `ErrSpace`. Free some space, or disable both indexes, which needs no reserve. If the error arrives before the rebuild starts, restoring the previous options also works.
+
+`Transaction` verifies the identifier and the signature of the stored transaction, so it never returns altered data.
 
 `MovementsPage` and `LatestMovementsPage` return up to 256 entries per page for one address. If the tip or the index changes between pages, they return `ErrCursorExpired`, and the query must start again.
 
@@ -39,14 +65,27 @@ The transaction and address indexes are optional and disabled by default. Changi
 
 Block headers are never pruned. The active tip and genesis always keep their bodies.
 
-- With `PruneGiB` set to 0, the store keeps the complete active history.
+- With `PruneGiB` set to 0, the store keeps the complete active history. The caller must use `ProtectHistory` while it stores a branch in several steps, because the store cannot know that the branch will become active.
 - With a budget of at least 5 GiB, the store removes the oldest bodies and undo data when it exceeds the budget, until it reaches 90% of it.
 - Bodies on alternative branches are removed once the branch leaves the active chain more than four blocks below the tip, even without a budget.
 - `ProtectHistory` keeps the branch that a pending block needs. Protected data can delay pruning.
+- The budget covers bodies and undo data after genesis. It does not include the database, waiting local blocks or segment space that is not yet compacted.
 
 `MinFreeDiskGiB` reserves free space on the volume (2 GiB by default). Writes that would use the reserve fail with `ErrSpace` from `galben-storage-blockfile`. If pruning is enabled, the store then tries to free space.
 
 `PruneStep` performs one bounded unit of work, and `Earliest` returns the first height of the continuous range of available bodies.
+
+## Damaged data
+
+Checksums detect altered bodies and undo data when they are read. The error matches `ErrDamaged` and names the block.
+
+- **Bodies:** `Damaged` lists the affected blocks, and `Repair` replaces a body with a verified copy. `galben-ledger` requests that copy from other peers automatically. Until then the segment with the damaged body is not compacted, but pruning continues in the others. An index rebuild skips the block and finishes when it is repaired or pruned.
+- **Undo data:** it cannot be downloaded. A reorganization rebuilds the state without it, and `DiscardUndo` or compaction removes the reference.
+- **Other read errors:** they stop the operation and never remove data.
+
+If the reference to the last record of a segment does not match the record header, `Open` keeps the whole segment instead of trimming it.
+
+`Open` still fails if the database, the active heights or the state are inconsistent, or if a segment is missing or too short. That data has no local copy. Check the disk, keep the directory for diagnosis and synchronize again with an empty data directory.
 
 ## Requirements
 

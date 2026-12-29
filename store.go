@@ -134,6 +134,10 @@ type Store struct {
 	historyRefs               map[Hash]int
 	locals                    map[Hash]LocalCandidate
 	localBytes, localRevision uint64
+	damaged                   damagedBodies
+	unindexed                 map[Hash]bool
+	held                      int
+	stale                     bool
 }
 
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }
@@ -234,7 +238,7 @@ func (s *Store) Block(hash Hash) ([]byte, error) {
 	if r.Body.Length == 0 {
 		return nil, ErrMissing
 	}
-	return s.files.Read(r.Body)
+	return s.readBody(hash, r.Body)
 }
 
 func (s *Store) Undo(hash Hash) ([]byte, error) {
@@ -244,7 +248,8 @@ func (s *Store) Undo(hash Hash) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.readUndo(r.Undo)
+	data, err := s.readUndo(r.Undo)
+	return data, damageError("undo data", hash, err)
 }
 
 func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
@@ -277,10 +282,8 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Lo
 		return nil, err
 	}
 	root := c.Directory(net.Mode)
-	for _, dir := range []string{"database", "temporary", "pending"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
-			return nil, err
-		}
+	if err := os.MkdirAll(filepath.Join(root, "database"), 0700); err != nil {
+		return nil, err
 	}
 	cache := pebble.NewCache(int64(c.DBCacheMiB * config.MiB))
 	defer cache.Unref()
@@ -385,7 +388,7 @@ func (s *Store) recover() error {
 		}
 	}
 	endsCheck, revCheck := map[uint64]uint64{}, map[uint64]uint64{}
-	ends, rev := map[uint64]uint64{}, map[uint64]uint64{}
+	ends, rev := map[uint64]blockfile.Ref{}, map[uint64]blockfile.Ref{}
 	candidates := make(map[Hash]struct{})
 	err = s.scan([]byte{'B'}, func(k, v []byte) error {
 		r, e := decode(v)
@@ -403,10 +406,10 @@ func (s *Store) recover() error {
 			return fmt.Errorf("block at height %d without current: %w", r.Header.Height, blockfile.ErrCorrupt)
 		}
 		if r.Body.Length != 0 {
-			ends[r.Body.File] = max(ends[r.Body.File], r.Body.End())
+			trackLast(ends, r.Body)
 		}
 		for _, u := range r.Undo {
-			rev[u.File] = max(rev[u.File], u.End())
+			trackLast(rev, u)
 		}
 		if legacy && s.initialized && (bytes.Compare(r.Work[:], current.Work[:]) > 0 || r.Work == current.Work && r.Header.Height > current.Header.Height) {
 			s.sequence++
@@ -473,20 +476,25 @@ func (s *Store) recover() error {
 			revCheck[u.File] += u.Length + blockfile.HeaderSize
 		}
 	}
-	for n, end := range ends {
+	bodyEnds, err := publishedEnds(s.files, ends)
+	if err != nil {
+		return err
+	}
+	undoEnds, err := publishedEnds(s.undo, rev)
+	if err != nil {
+		return err
+	}
+	for n, end := range bodyEnds {
 		if endsCheck[n] != end {
 			s.dirty[segment{false, n}] = true
 		}
 	}
-	for n, end := range rev {
+	for n, end := range undoEnds {
 		if revCheck[n] != end {
 			s.dirty[segment{true, n}] = true
 		}
 	}
-	if err = s.files.Recover(ends); err != nil {
-		return err
-	}
-	if err = s.undo.Recover(rev); err != nil {
+	if err = blockfile.RecoverBoth(s.files, s.undo, bodyEnds, undoEnds); err != nil {
 		return err
 	}
 	if err = s.discard(1 - s.generation); err != nil {
@@ -502,6 +510,25 @@ func (s *Store) recover() error {
 		return err
 	}
 	return s.ensureIndexes()
+}
+
+// trackLast keeps the record that determines the end of each segment.
+func trackLast(last map[uint64]blockfile.Ref, r blockfile.Ref) {
+	if known, ok := last[r.File]; !ok || r.End() > known.End() {
+		last[r.File] = r
+	}
+}
+
+func publishedEnds(f *blockfile.Files, last map[uint64]blockfile.Ref) (map[uint64]uint64, error) {
+	ends := make(map[uint64]uint64, len(last))
+	for n, r := range last {
+		end, err := f.PublishedEnd(r)
+		if err != nil {
+			return nil, err
+		}
+		ends[n] = end
+	}
+	return ends, nil
 }
 
 func (s *Store) Close() error {
@@ -712,6 +739,11 @@ func DecodeFrameWithRules(raw []byte, rules block.Rules) (*Frame, error) {
 func (f *Frame) Header() block.Header { return f.b.Header }
 func (f *Frame) Hash() Hash           { return f.b.Hash }
 func (f *Frame) CheckHash() error     { return f.b.CheckHash() }
+
+// Verify checks the producer signature and the body against the header alone.
+func (f *Frame) Verify(id block.ChainID, rules block.Rules) error {
+	return f.b.VerifyWithRules(id, rules)
+}
 
 func (f *Frame) Validate(v *validation.Validator, parent *state.View, now uint64) validation.Result {
 	return v.ValidateBlock(parent, &f.b, now)

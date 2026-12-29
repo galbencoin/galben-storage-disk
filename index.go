@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sort"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -72,18 +73,23 @@ func (s *Store) advanceMovements(batch *pebble.Batch) error {
 }
 
 func (s *Store) index(batch *pebble.Batch, b *block.Block, remove bool) error {
-	if s.cfg.AddressIndex && s.initialized && b.Header.Height <= s.live[s.tip].height {
-		active, err := s.active(b.Header.Height)
+	if err := s.changeCoverage(batch, b.Hash, b.Header.Height); err != nil {
+		return err
+	}
+	return s.writeIndexes(batch, b, remove)
+}
+
+func (s *Store) changeCoverage(batch *pebble.Batch, id Hash, height uint64) error {
+	if s.cfg.AddressIndex && s.initialized && height <= s.live[s.tip].height {
+		active, err := s.active(height)
 		if err != nil {
 			return err
 		}
-		if active == b.Hash {
-			if err = s.advanceMovements(batch); err != nil {
-				return err
-			}
+		if active == id {
+			return s.advanceMovements(batch)
 		}
 	}
-	return s.writeIndexes(batch, b, remove)
+	return nil
 }
 
 func (s *Store) writeIndexes(batch *pebble.Batch, b *block.Block, remove bool) error {
@@ -126,9 +132,7 @@ func (s *Store) writeIndexes(batch *pebble.Batch, b *block.Block, remove bool) e
 	return nil
 }
 
-// Rebuilding after configuration changes is restartable. Publish the options
-// marker last so an interrupted rebuild is never mistaken for a complete one.
-func (s *Store) ensureIndexes() error {
+func (s *Store) indexFlags() byte {
 	flags := byte(0)
 	if s.cfg.TxIndex {
 		flags |= 1
@@ -138,6 +142,14 @@ func (s *Store) ensureIndexes() error {
 		// layout. A legacy marker forces the restartable rebuild below.
 		flags |= 2 | 4
 	}
+	return flags
+}
+
+// Rebuilding after configuration changes is restartable. Publish the options
+// marker last so an interrupted rebuild is never mistaken for a complete one.
+// Disabling every index only frees space, so it does not depend on the reserve.
+func (s *Store) ensureIndexes() error {
+	flags := s.indexFlags()
 	prev, e := s.get([]byte("indexes"))
 	if e == nil && len(prev) == 1 && prev[0] == flags {
 		return nil
@@ -160,16 +172,26 @@ func (s *Store) ensureIndexes() error {
 			return e
 		}
 	}
+	if flags != 0 {
+		if e = s.checkSpace(uint64(batch.Len())); e != nil {
+			return fmt.Errorf("reset indexes: %w", e)
+		}
+	}
 	if e = s.commitDurable("reset indexes", batch, 0, nil); e != nil {
 		return e
 	}
 	if flags != 0 {
+		skipped := make(map[Hash]bool)
 		e = s.scan([]byte{'B'}, func(k, v []byte) error {
 			r, err := decode(v)
 			if err != nil || r.Body.Length == 0 {
 				return err
 			}
-			data, err := s.files.Read(r.Body)
+			data, err := s.readBody(Hash(k[1:]), r.Body)
+			if errors.Is(err, ErrDamaged) {
+				skipped[Hash(k[1:])] = true
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -182,13 +204,34 @@ func (s *Store) ensureIndexes() error {
 			if err = s.writeIndexes(current, &b, false); err != nil {
 				return err
 			}
+			if err = s.checkSpace(uint64(current.Len())); err != nil {
+				return fmt.Errorf("rebuild indexes: %w", err)
+			}
 			return s.commitDurable("rebuild indexes", current, 0, nil)
 		})
 		if e != nil {
 			return e
 		}
+		if len(skipped) != 0 {
+			// Without the marker the next Open repeats the rebuild, unless every
+			// skipped body is repaired or pruned before.
+			s.unindexed = skipped
+			return nil
+		}
+		if e = s.checkSpace(uint64(len("indexes") + 1)); e != nil {
+			return fmt.Errorf("publish indexes: %w", e)
+		}
 	}
 	return s.setDurable("publish indexes", []byte("indexes"), []byte{flags}, 0)
+}
+
+// finishIndexes adds the marker to the batch that settles the last body
+// skipped by a rebuild. The caller removes the entry after the commit.
+func (s *Store) finishIndexes(batch *pebble.Batch, id Hash) error {
+	if !s.unindexed[id] || len(s.unindexed) != 1 {
+		return nil
+	}
+	return batch.Set([]byte("indexes"), []byte{s.indexFlags()}, nil)
 }
 
 type Location struct {
@@ -239,9 +282,9 @@ func (s *Store) locations(prefix []byte) ([]Location, error) {
 const MaxMovementsPerPage = 256
 
 var (
-	ErrMovementLimit  = errors.New("invalid movement page size")
-	ErrInvalidCursor  = errors.New("invalid movement cursor")
-	ErrCursorExpired  = errors.New("movement history changed, restart pagination")
+	ErrMovementLimit = errors.New("invalid movement page size")
+	ErrInvalidCursor = errors.New("invalid movement cursor")
+	ErrCursorExpired = errors.New("movement history changed, restart pagination")
 )
 
 // MovementCursor identifies the last returned active entry. Pass it back
@@ -397,16 +440,40 @@ func (s *Store) Transaction(id state.ID) (transaction.Transaction, error) {
 	}
 	data, e := s.files.Slice(r.Body, uint64(l.Offset), uint64(l.Length))
 	if e != nil {
-		return nil, e
-	}
-	tx, e := transaction.Unmarshal(data)
-	if e != nil {
-		return nil, e
+		return nil, s.damagedBody(l.Block, e)
 	}
 	ctx := r.Header.Context(s.net.ChainID)
-	got, e := ctx.Hash(tx)
-	if e != nil || got != id {
+	tx, e := checkedTransaction(&ctx, id, data)
+	if e != nil {
+		return nil, s.damagedBody(l.Block, errors.Join(blockfile.ErrCorrupt, e))
+	}
+	return tx, nil
+}
+
+// Slice does not verify the record checksum and the identifier excludes the
+// signature. Check both to detect a change in any byte.
+func checkedTransaction(ctx *transaction.Context, id state.ID, data []byte) (transaction.Transaction, error) {
+	tx, err := transaction.Unmarshal(data)
+	if err != nil {
+		return nil, err
+	}
+	got, err := ctx.Hash(tx)
+	if err != nil {
+		return nil, err
+	}
+	if got != id {
 		return nil, blockfile.ErrCorrupt
+	}
+	switch t := tx.(type) {
+	case *transaction.Transfer:
+		err = ctx.Verify(t, t.SenderPublicKey)
+	case *transaction.BatchTransfer:
+		err = ctx.Verify(t, t.SenderPublicKey)
+	case *transaction.StakeDeposit:
+		err = ctx.Verify(t, t.SenderPublicKey)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return tx, nil
 }

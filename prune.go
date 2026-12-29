@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"errors"
 	"iter"
+	"slices"
 	"sync"
 	"time"
 
@@ -58,8 +59,8 @@ func (v *victims) Pop() any {
 
 type PruneStats struct {
 	BlocksRemoved, SegmentsFreed, ReferencesMoved uint64
-	LastProgress                                 time.Time
-	Blocked                                      string
+	LastProgress                                  time.Time
+	Blocked                                       string
 }
 
 func (s *Store) PruneStats() PruneStats {
@@ -130,6 +131,15 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	if err := s.measureSpace(); err != nil {
 		return false, err
 	}
+	// The switch of generations is already durable. Remove the former one here,
+	// never in the batch that publishes the current marker.
+	if s.stale {
+		if err := s.discard(1 - s.generation); err != nil {
+			return false, err
+		}
+		s.stale = false
+		return true, nil
+	}
 	if s.cursor != nil && s.cursor.limit != limit {
 		s.cursor.stop()
 		s.cursor = nil
@@ -140,7 +150,7 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 			return false, s.volume.blockedErr
 		}
 		s.volume.blockedErr = nil
-		if unchanged && !s.volume.low && s.stats.Blocked != "" && len(s.dirty) == 0 {
+		if unchanged && !s.volume.low && s.stats.Blocked != "" && len(s.dirty) == s.held {
 			return false, nil
 		}
 		c := &pruneCursor{limit: limit, revision: s.PruneRevision()}
@@ -168,7 +178,7 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 		s.volume.blockedFree, s.volume.blockedErr = s.volume.free, c.err
 		return false, c.err
 	}
-	more := c.revision != s.PruneRevision() || len(s.dirty) != 0 || s.volume.low
+	more := c.revision != s.PruneRevision() || len(s.dirty) != s.held || s.volume.low
 	if more || c.err != nil {
 		s.stats.Blocked = ""
 	} else if s.stats.Blocked != "" {
@@ -372,6 +382,7 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 		}
 	}
 	protected := false
+	rows := make(map[Hash][][]byte)
 	pins := prunePins{pinned: make(map[Hash]bool), retainAfter: ^uint64(0)}
 	for len(candidates) > 0 {
 		if !b.visit() {
@@ -401,9 +412,17 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 			protected = true
 			continue
 		}
-		if err := s.drop(v.id); err != nil {
+		if err := s.dropRows(v.id, rows[v.id]); errors.Is(err, ErrDamaged) {
+			// The search yields, so check the block again before removing it.
+			if rows[v.id], err = s.indexRows(v.id, b); err != nil {
+				return err
+			}
+			heap.Push(&candidates, v)
+			continue
+		} else if err != nil {
 			return err
 		}
+		delete(rows, v.id)
 		s.stats.BlocksRemoved++
 		s.stats.LastProgress = time.Now()
 		if !b.pause() {
@@ -421,15 +440,28 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 	return s.compact(b)
 }
 
-func (s *Store) drop(id Hash) error {
+func (s *Store) drop(id Hash) error { return s.dropRows(id, nil) }
+
+// dropRows needs the body to derive its index rows, unless the caller already
+// found them with indexRows. ErrDamaged requests that search.
+func (s *Store) dropRows(id Hash, rows [][]byte) error {
 	r, err := s.record(id)
 	if err != nil {
 		return err
 	}
 	b := s.db.NewBatch()
 	defer b.Close()
-	if s.cfg.TxIndex || s.cfg.AddressIndex {
-		raw, e := s.files.Read(r.Body)
+	if rows != nil {
+		for _, k := range rows {
+			if err = b.Delete(k, nil); err != nil {
+				return err
+			}
+		}
+		if err = s.changeCoverage(b, id, r.Header.Height); err != nil {
+			return err
+		}
+	} else if s.cfg.TxIndex || s.cfg.AddressIndex {
+		raw, e := s.readBody(id, r.Body)
 		if e != nil {
 			return e
 		}
@@ -440,6 +472,9 @@ func (s *Store) drop(id Hash) error {
 		if e = s.index(b, &body, true); e != nil {
 			return e
 		}
+	}
+	if err = s.finishIndexes(b, id); err != nil {
+		return err
 	}
 	old := s.live[id]
 	r.Body = blockfile.Ref{}
@@ -459,6 +494,8 @@ func (s *Store) drop(id Hash) error {
 	}
 	delete(s.live, id)
 	delete(s.alternatives, id)
+	delete(s.unindexed, id)
+	s.damaged.remove(id)
 	s.used -= old.size
 	s.dirty[segment{false, old.body.File}] = true
 	for _, ref := range old.undo {
@@ -493,10 +530,12 @@ func (s *Store) releaseSegment(seg segment, b *pruneBudget) error {
 }
 
 // A physical pass works on one reclaimable segment at a time. Charge the
-// records that must survive before removing any historical references.
+// records that must survive before removing any historical references. A
+// damaged survivor cannot move, so its segment cannot be freed.
 type spacePlan struct {
 	total, protected uint64
 	first            victim
+	held             bool
 }
 
 func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
@@ -532,6 +571,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 		}
 		_, side := s.alternatives[id]
 		keep := id == s.tip || r.height == 0 || pins.pinned[id] || !side && r.height > pins.retainAfter
+		held := keep && s.damaged.has(id)
 		add := func(seg segment, size uint64) {
 			p := plans[seg]
 			if p == nil {
@@ -541,6 +581,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 			p.total += size
 			if keep {
 				p.protected += size
+				p.held = p.held || held && !seg.undo
 			} else if p.first.height == 0 || r.height < p.first.height {
 				p.first = victim{id: id, height: r.height, side: side}
 			}
@@ -556,7 +597,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 		if !b.visit() {
 			return ErrClosed
 		}
-		if p.first.height == 0 {
+		if p.first.height == 0 || p.held {
 			continue
 		}
 		if best == nil || p.protected < best.protected || p.protected == best.protected && p.first.before(best.first) {
@@ -596,6 +637,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 	if remaining != best.total {
 		return nil
 	}
+	rows := make(map[Hash][][]byte)
 	for len(queue) != 0 {
 		if !b.visit() {
 			return ErrClosed
@@ -614,9 +656,20 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 			return s.spaceError("temporary space changed during pruning", best.protected)
 		}
 		size := segmentBytes(s.live[v.id], chosen)
-		if err := s.drop(v.id); err != nil {
+		if size == 0 {
+			// A repair moved the record while this pass was suspended.
+			return nil
+		}
+		if err := s.dropRows(v.id, rows[v.id]); errors.Is(err, ErrDamaged) {
+			if rows[v.id], err = s.indexRows(v.id, b); err != nil {
+				return err
+			}
+			heap.Push(&queue, v)
+			continue
+		} else if err != nil {
 			return err
 		}
+		delete(rows, v.id)
 		remaining -= size
 		s.stats.BlocksRemoved++
 		s.stats.LastProgress = time.Now()
@@ -674,9 +727,11 @@ func (r *relocations) Pop() any {
 }
 
 // Move surviving records before unlinking a mixed segment. Each reference
-// switch is durable, so a crash leaves only unreferenced bytes to reclaim.
+// switch is durable, so a crash leaves only unreferenced bytes to reclaim. A
+// damaged body holds its own segment until a repair, never the other ones.
 func (s *Store) compact(b *pruneBudget) error {
 	s.cursor.added = nil
+	s.held = 0
 	if len(s.dirty) == 0 {
 		return nil
 	}
@@ -729,9 +784,18 @@ func (s *Store) compact(b *pruneBudget) error {
 		if seg.undo {
 			f = s.undo
 		}
+		held := !seg.undo && slices.ContainsFunc(groups[seg], s.damaged.has)
 		for _, id := range groups[seg] {
+			if held {
+				break
+			}
 			if !b.visit() {
 				return ErrClosed
+			}
+			size := segmentBytes(s.live[id], seg)
+			if size == 0 {
+				// A repair moved the record while this pass was suspended.
+				continue
 			}
 			if (s.reserve() != 0 || s.cfg.PruneGiB != 0) && !s.fits(job.size) {
 				return s.spaceError("insufficient temporary space for segment compaction", job.size)
@@ -740,10 +804,25 @@ func (s *Store) compact(b *pruneBudget) error {
 			if err != nil {
 				return err
 			}
-			if err = s.relocateRecord(id, &r, seg, f); err != nil {
+			err = s.relocateRecord(id, &r, seg, f)
+			if errors.Is(err, ErrDamaged) && s.appendRollback == nil {
+				if !seg.undo {
+					held = true
+					break
+				}
+				if err = s.discardUndo(id); err != nil {
+					return err
+				}
+				job.size -= size
+				if !b.pause() {
+					return ErrClosed
+				}
+				continue
+			}
+			if err != nil {
 				return err
 			}
-			job.size -= segmentBytes(s.live[id], seg)
+			job.size -= size
 			s.track(id, r)
 			if _, ok := s.alternatives[id]; ok {
 				s.alternatives[id] = s.live[id]
@@ -754,9 +833,16 @@ func (s *Store) compact(b *pruneBudget) error {
 				return ErrClosed
 			}
 		}
+		if held {
+			s.held++
+			continue
+		}
 		if err := s.releaseSegment(seg, b); err != nil {
 			return err
 		}
+	}
+	if s.held != 0 {
+		s.stats.Blocked = "damaged block bodies hold their segments until repaired"
 	}
 	return nil
 }
@@ -774,7 +860,10 @@ func (s *Store) relocateRecord(id Hash, r *Record, seg segment, f *blockfile.Fil
 	move := func(ref *blockfile.Ref) error {
 		data, err := f.Read(*ref)
 		if err != nil {
-			return err
+			if seg.undo {
+				return damageError("undo data", id, err)
+			}
+			return s.damagedBody(id, err)
 		}
 		*ref, err = f.Append(data)
 		return s.writeError(err, uint64(len(data))+blockfile.HeaderSize)

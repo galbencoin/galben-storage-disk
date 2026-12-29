@@ -139,6 +139,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 		if err = s.discard(g); err != nil {
 			return err
 		}
+		// The inactive generation holds rows after a switch or a failed build.
+		s.stale = s.initialized
 		flush := func() error {
 			if batch.Len() < 16<<20 {
 				return nil
@@ -310,8 +312,8 @@ type forkDelta struct {
 	keys               map[string]struct{}
 }
 
-// planFork reads both paths before touching the batch. Missing history or
-// excessive work selects the generation switch. Damaged data stops the commit.
+// planFork reads both paths before touching the batch. Missing history, damaged
+// undo data and excessive work select the generation switch.
 func (s *Store) planFork(target Hash) (*forkDelta, error) {
 	const maxSteps = 32
 	remaining := uint64(8 << 20)
@@ -352,6 +354,9 @@ func (s *Store) planFork(target Hash) (*forkDelta, error) {
 				remaining -= ref.Length
 			}
 			data, err := s.readUndo(r.undo)
+			if errors.Is(err, blockfile.ErrCorrupt) {
+				return nil, nil
+			}
 			if err != nil {
 				return nil, err
 			}
