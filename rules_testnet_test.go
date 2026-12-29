@@ -4,7 +4,6 @@ package disk
 
 import (
 	"bytes"
-	"encoding/binary"
 	"testing"
 
 	"galben.org/node/internal/block"
@@ -18,19 +17,19 @@ func TestRuntimeRulesKeepDatabaseFormat(t *testing.T) {
 	net.Rules.ASRWindow = 3
 	net.Rules.MinimumBlockInterval = 2
 	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}))
-	var legacy bytes.Buffer
-	legacy.WriteString("GLB5:2")
-	check(t, binary.Write(&legacy, binary.BigEndian, struct {
-		Mode      protocol.NetworkMode
-		ChainID   [32]byte
-		Genesis   [64]byte
-		Consensus protocol.Consensus
-	}{net.Mode, net.ChainID, net.GenesisBlockHash, net.Consensus}))
+	// GLB5:2, testnet mode, 32-byte chain ID, 64-byte genesis hash,
+	// then the two big-endian uint64 difficulty parameters.
+	legacy := []byte("GLB5:2")
+	legacy = append(legacy, 1)
+	id, genesis := [32]byte{1}, [64]byte{2}
+	legacy = append(legacy, id[:]...)
+	legacy = append(legacy, genesis[:]...)
+	legacy = append(legacy, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 1, 0x9a, 0xa0)
 	for range 2 {
 		s := must(Open(c, net))
 		got := must(s.get([]byte("network")))
 		check(t, s.Close())
-		if !bytes.Equal(got, legacy.Bytes()) {
+		if !bytes.Equal(got, legacy) {
 			t.Fatal("runtime rules changed the database network record")
 		}
 	}
