@@ -20,6 +20,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 
 	"galben.org/node/internal/block"
+	"galben.org/node/internal/chain"
 	"galben.org/node/internal/config"
 	"galben.org/node/internal/protocol"
 	"galben.org/node/internal/state"
@@ -1008,8 +1009,27 @@ func (s *Store) Usage() (Usage, error) {
 	return u, err
 }
 
-func (s *Store) HasPending() bool {
+// HasPending reports whether a stored intent or a local candidate outranks the
+// given tip. It counts any block whose rank cannot be read.
+func (s *Store) HasPending(tip chain.Rank) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.intents) != 0 || len(s.locals) != 0
+	for id := range s.intents {
+		r, err := s.record(id)
+		if err != nil || chain.Better(chain.Rank{Work: r.AccumulatedWork(), Height: r.Header.Height}, tip) {
+			return true
+		}
+	}
+	for _, c := range s.locals {
+		parent, err := s.record(c.Parent)
+		if err != nil {
+			return true
+		}
+		work := parent.AccumulatedWork()
+		work.Add(work, new(big.Int).SetBytes(c.Work[:]))
+		if chain.Better(chain.Rank{Work: work, Height: parent.Header.Height + 1}, tip) {
+			return true
+		}
+	}
+	return false
 }
