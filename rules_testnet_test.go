@@ -1,5 +1,7 @@
 //go:build testnet
 
+// Experimental rules must not change the database format.
+
 package disk
 
 import (

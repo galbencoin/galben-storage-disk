@@ -1,3 +1,5 @@
+// Detection, repair and pruning of damaged data.
+
 package disk
 
 import (

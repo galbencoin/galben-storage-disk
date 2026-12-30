@@ -16,8 +16,11 @@ import (
 	"galben.org/node/internal/transaction"
 )
 
+// transactionFees returns the total fees paid in a block.
 func transactionFees(b *block.Block) (state.Amount, error) { return transaction.TotalFees(b.Body) }
 
+// addresses returns every address that a transaction affects, without
+// repetitions.
 func addresses(tx transaction.Transaction) map[state.Address]bool {
 	a := make(map[state.Address]bool)
 	switch t := tx.(type) {
@@ -51,6 +54,7 @@ func movementKey(a state.Address, height uint64, offset uint32, id state.ID, has
 	return append(k, hash[:]...)
 }
 
+// movementRevision reads the counter that expires history cursors.
 func (s *Store) movementRevision() (uint64, error) {
 	data, err := s.get([]byte("movementRevision"))
 	if err != nil {
@@ -72,6 +76,8 @@ func (s *Store) advanceMovements(batch *pebble.Batch) error {
 	return batch.Set([]byte("movementRevision"), binary.BigEndian.AppendUint64(nil, revision+1), nil)
 }
 
+// index adds or removes the index entries of a block and expires the cursors
+// if the block is on the active chain.
 func (s *Store) index(batch *pebble.Batch, b *block.Block, remove bool) error {
 	if err := s.changeCoverage(batch, b.Hash, b.Header.Height); err != nil {
 		return err
@@ -79,6 +85,8 @@ func (s *Store) index(batch *pebble.Batch, b *block.Block, remove bool) error {
 	return s.writeIndexes(batch, b, remove)
 }
 
+// changeCoverage expires the address cursors when the body of an active block
+// appears or disappears.
 func (s *Store) changeCoverage(batch *pebble.Batch, id Hash, height uint64) error {
 	if s.cfg.AddressIndex && s.initialized && height <= s.live[s.tip].height {
 		active, err := s.active(height)
@@ -92,11 +100,15 @@ func (s *Store) changeCoverage(batch *pebble.Batch, id Hash, height uint64) erro
 	return nil
 }
 
+// writeIndexes adds or removes one row per transaction and per affected
+// address. Each value holds the offset and length of the transaction within
+// the frame.
 func (s *Store) writeIndexes(batch *pebble.Batch, b *block.Block, remove bool) error {
 	if !s.cfg.TxIndex && !s.cfg.AddressIndex {
 		return nil
 	}
 	ctx := b.Header.Context(s.net.ChainID)
+	// The body starts after the block hash and the header.
 	offset := uint32(block.HashSize + block.HeaderSize)
 	for _, tx := range b.Body {
 		id, err := ctx.Hash(tx)
@@ -132,6 +144,7 @@ func (s *Store) writeIndexes(batch *pebble.Batch, b *block.Block, remove bool) e
 	return nil
 }
 
+// indexFlags encodes the enabled indexes and the layout of their keys.
 func (s *Store) indexFlags() byte {
 	flags := byte(0)
 	if s.cfg.TxIndex {
@@ -157,6 +170,7 @@ func (s *Store) ensureIndexes() error {
 	if e != nil && !errors.Is(e, ErrMissing) {
 		return e
 	}
+	// Remove the marker and the old rows in one batch, then rebuild.
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if s.cfg.AddressIndex {
@@ -234,6 +248,7 @@ func (s *Store) finishIndexes(batch *pebble.Batch, id Hash) error {
 	return batch.Set([]byte("indexes"), []byte{s.indexFlags()}, nil)
 }
 
+// Location gives the position of an indexed transaction within its block.
 type Location struct {
 	Block          Hash
 	Height         uint64
@@ -241,6 +256,8 @@ type Location struct {
 	Offset, Length uint32
 }
 
+// locations returns the entries of the transaction index that belong to the
+// active chain, sorted by position.
 func (s *Store) locations(prefix []byte) ([]Location, error) {
 	var out []Location
 	err := s.scan(prefix, func(k, v []byte) error {
@@ -262,6 +279,7 @@ func (s *Store) locations(prefix []byte) ([]Location, error) {
 		if e != nil {
 			return e
 		}
+		// The row belongs to an alternative branch.
 		if active != loc.Block {
 			return nil
 		}
@@ -279,8 +297,10 @@ func (s *Store) locations(prefix []byte) ([]Location, error) {
 	return out, err
 }
 
+// MaxMovementsPerPage is the largest page that a caller can request.
 const MaxMovementsPerPage = 256
 
+// Errors specific to paginated history queries.
 var (
 	ErrMovementLimit = errors.New("invalid movement page size")
 	ErrInvalidCursor = errors.New("invalid movement cursor")
@@ -321,6 +341,8 @@ func (s *Store) LatestMovementsPage(a state.Address, after *MovementCursor, limi
 	return s.movements(a, after, limit, true)
 }
 
+// movements walks the address index in either direction. A limit of zero
+// returns every entry.
 func (s *Store) movements(a state.Address, after *MovementCursor, limit int, reverse bool) (out []Location, next *MovementCursor, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -331,6 +353,7 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 	if err != nil {
 		return nil, nil, err
 	}
+	// The cursor is only valid for the same query and the same chain.
 	if after != nil {
 		if after.Address != a || after.Reverse != reverse {
 			return nil, nil, ErrInvalidCursor
@@ -339,6 +362,7 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 			return nil, nil, ErrCursorExpired
 		}
 	}
+	// Calculate the exclusive upper bound of the address prefix.
 	prefix := append([]byte{'A'}, a[:]...)
 	end := bytes.Clone(prefix)
 	for end[len(end)-1] == 255 {
@@ -355,6 +379,7 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 		start, step = it.Last, it.Prev
 	}
 	var valid bool
+	// Resume just after the last entry returned, which must still exist.
 	if after == nil {
 		valid = start()
 	} else {
@@ -374,6 +399,7 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 		}
 		valid = step()
 	}
+	// Consecutive rows often share the height, so remember the active hash.
 	var height uint64
 	var active Hash
 	var known bool
@@ -399,6 +425,7 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 			}
 			known = true
 		}
+		// Skip the entries of alternative branches.
 		if active != loc.Block {
 			continue
 		}
@@ -420,6 +447,8 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 	return out, nil, it.Error()
 }
 
+// Transaction returns a transaction of the active chain by its identifier. It
+// requires the transaction index.
 func (s *Store) Transaction(id state.ID) (transaction.Transaction, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

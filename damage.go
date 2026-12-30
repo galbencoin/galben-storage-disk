@@ -19,6 +19,8 @@ import (
 // data. Damage to the database itself never matches this error.
 var ErrDamaged = errors.New("stored block data is damaged")
 
+// damageError converts a corrupt record into ErrDamaged and names the block.
+// It returns other errors unchanged.
 func damageError(part string, id Hash, err error) error {
 	if !errors.Is(err, blockfile.ErrCorrupt) {
 		return err
@@ -33,6 +35,7 @@ type damagedBodies struct {
 	ids map[Hash]bool
 }
 
+// add registers a block and reports whether it was new.
 func (d *damagedBodies) add(id Hash) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -46,12 +49,14 @@ func (d *damagedBodies) add(id Hash) bool {
 	return true
 }
 
+// remove deletes a block from the list.
 func (d *damagedBodies) remove(id Hash) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.ids, id)
 }
 
+// has reports whether a block is on the list.
 func (d *damagedBodies) has(id Hash) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -67,6 +72,7 @@ func (s *Store) damagedBody(id Hash, err error) error {
 	return damageError("body", id, err)
 }
 
+// readBody reads a body and registers the block if it is damaged.
 func (s *Store) readBody(id Hash, ref blockfile.Ref) ([]byte, error) {
 	raw, err := s.files.Read(ref)
 	return raw, s.damagedBody(id, err)
@@ -84,6 +90,7 @@ func (s *Store) Damaged() []Hash {
 	return ids
 }
 
+// IsDamaged reports whether a block is waiting for a valid body.
 func (s *Store) IsDamaged(id Hash) bool { return s.damaged.has(id) }
 
 // Repair replaces a body listed by Damaged and does nothing for other blocks.
@@ -112,10 +119,12 @@ func (s *Store) Repair(f *Frame) (result error) {
 	if r.Header != f.b.Header {
 		return block.ErrHash
 	}
+	// The body was pruned in the meantime, so there is nothing to repair.
 	if r.Body.Length == 0 {
 		s.damaged.remove(id)
 		return nil
 	}
+	// Read again to confirm the damage before replacing the reference.
 	if _, err = s.files.Read(r.Body); !errors.Is(err, blockfile.ErrCorrupt) {
 		if err == nil {
 			s.damaged.remove(id)
@@ -183,6 +192,7 @@ func (s *Store) DiscardUndo(id Hash) error {
 	return s.discardUndo(id)
 }
 
+// discardUndo is DiscardUndo for callers that hold the lock.
 func (s *Store) discardUndo(id Hash) error {
 	r, err := s.record(id)
 	if err != nil || len(r.Undo) == 0 {

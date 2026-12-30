@@ -22,6 +22,7 @@ type LocalCandidate struct {
 	size              uint64
 }
 
+// localCandidate checks the header of a frame and extracts its metadata.
 func localCandidate(id Hash, order uint64, raw []byte) (LocalCandidate, error) {
 	if order == 0 || order == ^uint64(0) || len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return LocalCandidate{}, block.ErrFormat
@@ -34,6 +35,7 @@ func localCandidate(id Hash, order uint64, raw []byte) (LocalCandidate, error) {
 	if err != nil || hash != id || Hash(raw[:block.HashSize]) != id || h.Height == 0 {
 		return LocalCandidate{}, block.ErrHash
 	}
+	// Only the block's own work is known here. The parent supplies the rest.
 	work, err := chain.BlockWork(h.Height, h.PowTarget)
 	if err != nil {
 		return LocalCandidate{}, err
@@ -43,8 +45,10 @@ func localCandidate(id Hash, order uint64, raw []byte) (LocalCandidate, error) {
 	return c, nil
 }
 
+// ErrLocalCapacity reports that no more local blocks can be stored.
 var ErrLocalCapacity = errors.New("local candidate storage limit reached")
 
+// Size returns the length of the stored frame.
 func (c LocalCandidate) Size() uint64 { return c.size }
 
 // LocalLimitError reports inherited excess, not a full but valid budget.
@@ -58,6 +62,7 @@ func (s *Store) LocalLimitError() error {
 	return nil
 }
 
+// checkLocal reports whether a frame of this size fits in the limits.
 func (s *Store) checkLocal(size uint64) error {
 	limits := s.cfg.Validation
 	if len(s.locals) >= limits.MaxPendingBlocks || s.localBytes > limits.MaxPendingBlocksMemory || size > limits.MaxPendingBlocksMemory-s.localBytes {
@@ -66,6 +71,7 @@ func (s *Store) checkLocal(size uint64) error {
 	return nil
 }
 
+// trackLocal registers a stored candidate and protects its parent's history.
 func (s *Store) trackLocal(c LocalCandidate) {
 	s.locals[c.ID] = c
 	s.localRevision++
@@ -73,6 +79,7 @@ func (s *Store) trackLocal(c LocalCandidate) {
 	s.retainHistory(c.Parent)
 }
 
+// forgetLocal removes a candidate from memory and releases the protection.
 func (s *Store) forgetLocal(id Hash) {
 	if c, ok := s.locals[id]; ok {
 		delete(s.locals, id)
@@ -82,6 +89,7 @@ func (s *Store) forgetLocal(id Hash) {
 	}
 }
 
+// loadLocals reads the waiting candidates when the store opens.
 func (s *Store) loadLocals() error {
 	s.locals = make(map[Hash]LocalCandidate)
 	return s.scan([]byte{'L'}, func(k, v []byte) error {
@@ -113,6 +121,7 @@ func (s *Store) SaveLocal(id Hash, order uint64, raw []byte) (uint64, error) {
 	if c.Parent != s.tip || !s.initialized {
 		return 0, state.ErrParent
 	}
+	// The same block was already saved, so return its original order.
 	if old, ok := s.locals[id]; ok {
 		frame, err := s.localFrame(old)
 		if err != nil {
@@ -138,6 +147,7 @@ func (s *Store) SaveLocal(id Hash, order uint64, raw []byte) (uint64, error) {
 	return order, nil
 }
 
+// LocalCandidates returns the waiting candidates in arrival order.
 func (s *Store) LocalCandidates() []LocalCandidate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -155,6 +165,7 @@ func (s *Store) LocalCandidatesSince(revision uint64) (uint64, []LocalCandidate)
 	return s.localRevision, s.localCandidates()
 }
 
+// localCandidates builds the sorted list. The caller holds the lock.
 func (s *Store) localCandidates() []LocalCandidate {
 	out := make([]LocalCandidate, 0, len(s.locals))
 	for _, c := range s.locals {
@@ -164,6 +175,7 @@ func (s *Store) localCandidates() []LocalCandidate {
 	return out
 }
 
+// localFrame reads a stored frame and compares it with its metadata.
 func (s *Store) localFrame(c LocalCandidate) ([]byte, error) {
 	v, err := s.get(key('L', c.ID))
 	if err != nil {
@@ -175,6 +187,7 @@ func (s *Store) localFrame(c LocalCandidate) ([]byte, error) {
 	return v[8:], nil
 }
 
+// LocalFrame returns the frame of a waiting candidate.
 func (s *Store) LocalFrame(id Hash) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -188,6 +201,7 @@ func (s *Store) LocalFrame(id Hash) ([]byte, error) {
 	return s.localFrame(c)
 }
 
+// dropLocal deletes a waiting candidate. The caller holds the lock.
 func (s *Store) dropLocal(id Hash) error {
 	if _, ok := s.locals[id]; !ok {
 		return nil

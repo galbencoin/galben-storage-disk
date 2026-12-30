@@ -13,8 +13,10 @@ import (
 	"galben.org/node/internal/storage/blockfile"
 )
 
+// ErrBusy reports that another operation holds the store. Try again later.
 var ErrBusy = errors.New("foreground access in progress")
 
+// liveRecord is the data that pruning needs about a block with a body.
 type liveRecord struct {
 	height, size uint64
 	parent       Hash
@@ -22,24 +24,29 @@ type liveRecord struct {
 	undo         []blockfile.Ref
 }
 
+// track registers a block that has a body.
 func (s *Store) track(id Hash, r Record) {
 	if r.Body.Length != 0 {
 		s.live[id] = liveRecord{r.Header.Height, r.Size(), r.Header.PreviousBlockHash, r.Body, r.Undo}
 	}
 }
 
+// victim is a block that pruning can remove.
 type victim struct {
 	id            Hash
 	height        uint64
 	side, expired bool
 }
 
+// victims is a heap that returns the best block to remove first.
 type victims []victim
 
 func (v victims) Len() int           { return len(v) }
 func (v victims) Swap(i, j int)      { v[i], v[j] = v[j], v[i] }
 func (v victims) Less(i, j int) bool { return v[i].before(v[j]) }
 
+// before sorts expired branches first, then other alternative blocks, then
+// active blocks from the oldest one.
 func (a victim) before(b victim) bool {
 	if a.expired != b.expired {
 		return a.expired
@@ -57,18 +64,22 @@ func (v *victims) Pop() any {
 	return x
 }
 
+// PruneStats counts the work of pruning since the store was opened. Blocked
+// explains why the last pass could not continue.
 type PruneStats struct {
 	BlocksRemoved, SegmentsFreed, ReferencesMoved uint64
 	LastProgress                                  time.Time
 	Blocked                                       string
 }
 
+// PruneStats returns the current counters.
 func (s *Store) PruneStats() PruneStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.stats
 }
 
+// pruneBatch is the number of entries examined before releasing the lock.
 const pruneBatch = 256
 
 // The suspended iterator owns only in-memory selection and grouping data.
@@ -82,11 +93,14 @@ type pruneCursor struct {
 	err      error
 }
 
+// pruneBudget suspends a pass after a limited number of steps.
 type pruneBudget struct {
 	yield func(struct{}) bool
 	steps int
 }
 
+// visit counts one step and suspends the pass when the batch is complete. It
+// returns false if the pass must end.
 func (b *pruneBudget) visit() bool {
 	b.steps++
 	if b.steps <= pruneBatch {
@@ -99,11 +113,13 @@ func (b *pruneBudget) visit() bool {
 	return true
 }
 
+// pause suspends the pass immediately, usually after a durable change.
 func (b *pruneBudget) pause() bool {
 	b.steps = 0
 	return b.yield(struct{}{})
 }
 
+// PruneRevision returns a counter that changes when pruning could progress.
 func (s *Store) PruneRevision() uint64 { return s.revision.Load() }
 
 // PruneStep scans a bounded batch or publishes one durable change. A reserved
@@ -112,6 +128,7 @@ func (s *Store) PruneStep(reserved bool) (bool, error) {
 	return s.pruneStep(s.cfg.PruneGiB*config.GiB, reserved)
 }
 
+// pruneStep starts or resumes a pass for the given limit in bytes.
 func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	if reserved {
 		s.mu.Lock()
@@ -122,6 +139,7 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	if s.db == nil {
 		return false, ErrClosed
 	}
+	// Finish an interrupted cleanup before anything else.
 	if err := s.retryAppendRollback(); err != nil {
 		return false, err
 	}
@@ -140,10 +158,12 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 		s.stale = false
 		return true, nil
 	}
+	// A different limit invalidates the selection made so far.
 	if s.cursor != nil && s.cursor.limit != limit {
 		s.cursor.stop()
 		s.cursor = nil
 	}
+	// Do not repeat a blocked pass until something changes.
 	if s.cursor == nil {
 		unchanged := s.blockedRevision == s.PruneRevision() && s.blockedLimit == limit
 		if unchanged && s.volume.blockedErr != nil && s.volume.free == s.volume.blockedFree {
@@ -154,6 +174,8 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 			return false, nil
 		}
 		c := &pruneCursor{limit: limit, revision: s.PruneRevision()}
+		// Run the pass as a coroutine. Each call to next continues it until
+		// its next pause.
 		c.next, c.stop = iter.Pull(func(yield func(struct{}) bool) {
 			c.err = s.prunePass(limit, &pruneBudget{yield: yield})
 		})
@@ -187,10 +209,12 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 	return more, c.err
 }
 
+// Prune runs steps until there is no more work or busy returns true.
 func (s *Store) Prune(busy func() bool) error {
 	return s.prune(s.cfg.PruneGiB*config.GiB, busy)
 }
 
+// prune is Prune with an explicit limit.
 func (s *Store) prune(limit uint64, busy func() bool) error {
 	for busy == nil || !busy() {
 		more, err := s.pruneStep(limit, false)
@@ -217,6 +241,7 @@ func (s *Store) ProtectHistory(parent Hash) (func(), error) {
 	}), nil
 }
 
+// retainHistory adds one reference to the history of a parent.
 func (s *Store) retainHistory(parent Hash) {
 	if s.historyRefs == nil {
 		s.historyRefs = make(map[Hash]int)
@@ -230,6 +255,7 @@ func (s *Store) retainHistory(parent Hash) {
 	}
 }
 
+// releaseHistory removes one reference.
 func (s *Store) releaseHistory(parent Hash) {
 	if s.historyRefs[parent] > 1 {
 		s.historyRefs[parent]--
@@ -250,6 +276,8 @@ type prunePins struct {
 	retainAfter uint64
 }
 
+// include protects the path from a block to the active chain, and the active
+// blocks above the fork point, whose undo data a reorganization would need.
 func (p *prunePins) include(s *Store, id Hash, b *pruneBudget) error {
 	for !p.pinned[id] {
 		if !b.visit() {
@@ -276,6 +304,7 @@ func (p *prunePins) include(s *Store, id Hash, b *pruneBudget) error {
 	return nil
 }
 
+// refresh adds the protections created since the last call.
 func (p *prunePins) refresh(s *Store, b *pruneBudget) error {
 	c := s.cursor
 	if c.added == nil {
@@ -313,12 +342,16 @@ func (p *prunePins) refresh(s *Store, b *pruneBudget) error {
 	return nil
 }
 
+// prunePass selects the blocks to remove, removes them one at a time and then
+// compacts their segments.
 func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 	if s.volume.low {
 		return s.reclaim(limit, b)
 	}
 	generation, fork := s.generation, s.forkRevision
 	tip := s.live[s.tip].height
+	// Alternative blocks expire even without a budget. Active blocks are only
+	// considered when the budget is exceeded.
 	var candidates victims
 	pressure := limit != 0 && (s.used > limit || s.shrinking)
 	s.shrinking = pressure
@@ -337,6 +370,8 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 		}
 		_, side := s.alternatives[id]
 		expired := false
+		// Walk down the branch to its fork point to find out if it has
+		// expired. The result is stored for every block on the way.
 		if side {
 			h, parent := r.height-1, r.parent
 			var path []Hash
@@ -381,6 +416,7 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 			heap.Push(&candidates, victim{id, r.height, side, expired})
 		}
 	}
+	// Remove the selected blocks, checking the protections before each one.
 	protected := false
 	rows := make(map[Hash][][]byte)
 	pins := prunePins{pinned: make(map[Hash]bool), retainAfter: ^uint64(0)}
@@ -440,6 +476,7 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 	return s.compact(b)
 }
 
+// drop removes the body and undo data of a block.
 func (s *Store) drop(id Hash) error { return s.dropRows(id, nil) }
 
 // dropRows needs the body to derive its index rows, unless the caller already
@@ -473,6 +510,7 @@ func (s *Store) dropRows(id Hash, rows [][]byte) error {
 			return e
 		}
 	}
+	// Update the index marker, the record and the rows in the same batch.
 	if err = s.finishIndexes(b, id); err != nil {
 		return err
 	}
@@ -504,11 +542,13 @@ func (s *Store) dropRows(id Hash, rows [][]byte) error {
 	return nil
 }
 
+// segment identifies a file of either family.
 type segment struct {
 	undo bool
 	file uint64
 }
 
+// releaseSegment deletes a segment without live records.
 func (s *Store) releaseSegment(seg segment, b *pruneBudget) error {
 	f := s.files
 	if seg.undo {
@@ -538,8 +578,11 @@ type spacePlan struct {
 	held             bool
 }
 
+// reclaim frees disk space when the volume is below its reserve. It works on
+// one segment, chosen to preserve as few protected records as possible.
 func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 	start := s.volume.free
+	// Try the pending compaction first. It might free enough space.
 	if len(s.dirty) != 0 {
 		freed := s.stats.SegmentsFreed
 		err := s.compact(b)
@@ -564,6 +607,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 	if err := pins.refresh(s, b); err != nil {
 		return err
 	}
+	// Calculate what each segment contains and what must be preserved.
 	plans := make(map[segment]*spacePlan)
 	for id, r := range s.live {
 		if !b.visit() {
@@ -591,6 +635,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 			add(segment{true, u.File}, u.Length+blockfile.HeaderSize)
 		}
 	}
+	// Choose the segment with the fewest protected bytes.
 	var chosen segment
 	var best *spacePlan
 	for seg, p := range plans {
@@ -634,6 +679,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 			heap.Push(&queue, victim{id: id, height: r.height, side: side})
 		}
 	}
+	// The segment changed during the scan, so start again in another pass.
 	if remaining != best.total {
 		return nil
 	}
@@ -679,6 +725,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 		if !s.volume.low || remaining == 0 {
 			break
 		}
+		// Stop as soon as the freed space covers the deficit.
 		deficit := s.reserve() + s.volume.needed + spaceMargin - s.volume.free
 		if s.fits(remaining) && best.total-remaining >= deficit {
 			break
@@ -694,6 +741,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 	return err
 }
 
+// segmentBytes returns the bytes of a record that are stored in a segment.
 func segmentBytes(r liveRecord, seg segment) uint64 {
 	var size uint64
 	if seg.undo {
@@ -708,11 +756,13 @@ func segmentBytes(r liveRecord, seg segment) uint64 {
 	return size
 }
 
+// relocation is a segment that still has live records to move.
 type relocation struct {
 	seg  segment
 	size uint64
 }
 
+// relocations is a heap that returns the smallest job first.
 type relocations []relocation
 
 func (r relocations) Len() int           { return len(r) }
@@ -740,6 +790,7 @@ func (s *Store) compact(b *pruneBudget) error {
 	s.files.Rotate()
 	s.undo.Rotate()
 	s.segmentKnown = false
+	// Group the live records of each dirty segment.
 	groups := make(map[segment][]Hash)
 	sizes := make(map[segment]uint64)
 	for id, r := range s.live {
@@ -774,6 +825,7 @@ func (s *Store) compact(b *pruneBudget) error {
 			return err
 		}
 	}
+	// Move the records of the mixed segments, starting with the smallest job.
 	for len(mixed) != 0 {
 		if !b.visit() {
 			return ErrClosed
@@ -857,6 +909,8 @@ func (s *Store) relocateRecord(id Hash, r *Record, seg segment, f *blockfile.Fil
 			result = errors.Join(result, s.abortAppends(c))
 		}
 	}()
+	// move copies one record to the current segment and updates its
+	// reference.
 	move := func(ref *blockfile.Ref) error {
 		data, err := f.Read(*ref)
 		if err != nil {
@@ -901,6 +955,7 @@ func (s *Store) Earliest() uint64 {
 	return s.earliest
 }
 
+// updateEarliest walks back from the tip to the first missing body.
 func (s *Store) updateEarliest() {
 	s.earliest = 0
 	id := s.tip

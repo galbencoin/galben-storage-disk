@@ -1,3 +1,5 @@
+// The log must not contain the text of the database messages.
+
 package disk
 
 import (

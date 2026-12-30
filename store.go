@@ -28,6 +28,7 @@ import (
 	"galben.org/node/internal/validation"
 )
 
+// Errors that callers classify with errors.Is.
 var (
 	ErrMissing = errors.New("historical data not available locally")
 	ErrIndex   = errors.New("optional index is disabled")
@@ -35,9 +36,15 @@ var (
 	ErrNetwork = errors.New("storage version or network mismatch")
 )
 
+// ErrUncertain reports a commit whose result is unknown. The store stops
+// accepting operations until it is opened again.
 var ErrUncertain = errors.New("storage durability uncertain, close and reopen storage")
 
+// Hash is a block hash.
 type Hash = state.Hash
+
+// Record is the database entry of one block. An empty Body or Undo means that
+// the data was pruned or never stored. The header is kept permanently.
 type Record struct {
 	Header block.Header
 	Work   [80]byte
@@ -46,7 +53,10 @@ type Record struct {
 	Undo   []blockfile.Ref
 }
 
+// AccumulatedWork returns the total work of the branch up to this block.
 func (r Record) AccumulatedWork() *big.Int { return new(big.Int).SetBytes(r.Work[:]) }
+
+// Size returns the bytes that the block uses in the segments.
 func (r Record) Size() uint64 {
 	var total uint64
 	if r.Body.Length != 0 {
@@ -58,6 +68,8 @@ func (r Record) Size() uint64 {
 	return total
 }
 
+// encode serializes the record. The undo references go last because their
+// number varies.
 func (r Record) encode() ([]byte, error) {
 	data := new(bytes.Buffer)
 	for _, x := range []any{r.Header, r.Work, r.Fees, r.Body, r.Undo} {
@@ -68,6 +80,7 @@ func (r Record) encode() ([]byte, error) {
 	return data.Bytes(), nil
 }
 
+// decode reverses encode.
 func decode(raw []byte) (Record, error) {
 	var r Record
 	reader := bytes.NewReader(raw)
@@ -76,6 +89,8 @@ func decode(raw []byte) (Record, error) {
 			return r, err
 		}
 	}
+	// Each reference takes 24 bytes, so the rest must contain whole
+	// references.
 	if reader.Len()%24 != 0 {
 		return r, blockfile.ErrCorrupt
 	}
@@ -93,12 +108,25 @@ type PersistenceStats struct {
 	PublishedRecords, PublishedTips uint64
 }
 
+// PersistenceStats returns the counters accumulated since the store was
+// opened.
 func (s *Store) PersistenceStats() PersistenceStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.persistence
 }
 
+// Store is the persistent storage of one network. The mutex protects every
+// field except the atomic ones.
+//
+// The live map contains each block that still has a body, and alternatives
+// contains those outside the active chain. The bytes in used count toward the
+// pruning budget. A segment in dirty has space to recover. The intents are
+// stored blocks that wait for activation, and locals are blocks mined by this
+// node. The generation selects the prefix of the active state and height map.
+// The cursor holds a suspended pruning pass, and revision changes whenever a
+// new pass could make progress. After an uncertain commit, db moves to
+// quarantined.
 type Store struct {
 	logger                    *slog.Logger
 	persistence               PersistenceStats
@@ -141,8 +169,12 @@ type Store struct {
 	stale                     bool
 }
 
+// key and at build database keys from a one-byte prefix and a block hash or a
+// height.
 func key(prefix byte, h Hash) []byte  { return append([]byte{prefix}, h[:]...) }
 func at(prefix byte, h uint64) []byte { return binary.BigEndian.AppendUint64([]byte{prefix}, h) }
+
+// get returns a copy of a value, or ErrMissing if the key does not exist.
 func (s *Store) get(k []byte) ([]byte, error) {
 	if s.db == nil {
 		return nil, ErrClosed
@@ -157,10 +189,13 @@ func (s *Store) get(k []byte) ([]byte, error) {
 	return bytes.Clone(data), closer.Close()
 }
 
+// scan visits the keys with the given prefix in ascending order. The slices
+// are only valid during the call to fn.
 func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) (result error) {
 	if s.db == nil {
 		return ErrClosed
 	}
+	// Calculate the exclusive upper bound of the prefix.
 	end := bytes.Clone(prefix)
 	for len(end) > 0 && end[len(end)-1] == 255 {
 		end = end[:len(end)-1]
@@ -179,6 +214,7 @@ func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) (result error) {
 	return it.Error()
 }
 
+// record reads the entry of a block. The caller holds the lock.
 func (s *Store) record(h Hash) (Record, error) {
 	data, err := s.get(key('B', h))
 	if err != nil {
@@ -187,12 +223,15 @@ func (s *Store) record(h Hash) (Record, error) {
 	return decode(data)
 }
 
+// Record returns the database entry of a block.
 func (s *Store) Record(h Hash) (Record, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.record(h)
 }
 
+// active returns the hash of the active block at height. The caller holds the
+// lock.
 func (s *Store) active(height uint64) (Hash, error) {
 	data, err := s.get(at('H'+s.generation, height))
 	if err != nil {
@@ -204,6 +243,7 @@ func (s *Store) active(height uint64) (Hash, error) {
 	return Hash(data), nil
 }
 
+// ActiveHash returns the hash of the active block at height.
 func (s *Store) ActiveHash(height uint64) (Hash, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -229,6 +269,8 @@ func (s *Store) RetainedPath(id Hash, height uint64, ancestor Hash, fork uint64)
 	return id == ancestor
 }
 
+// Block returns the complete frame of a stored block. It fails with
+// ErrMissing if the body was pruned.
 func (s *Store) Block(hash Hash) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -242,6 +284,7 @@ func (s *Store) Block(hash Hash) ([]byte, error) {
 	return s.readBody(hash, r.Body)
 }
 
+// Undo returns the undo data of a stored block.
 func (s *Store) Undo(hash Hash) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -253,6 +296,7 @@ func (s *Store) Undo(hash Hash) ([]byte, error) {
 	return data, damageError("undo data", hash, err)
 }
 
+// readUndo joins the fragments of the undo data.
 func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
 	if len(refs) == 0 {
 		return nil, ErrMissing
@@ -268,10 +312,13 @@ func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
 	return data, nil
 }
 
+// Open opens or creates the store of a network and recovers its last complete
+// state.
 func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 	return OpenWithLogger(c, net, nil)
 }
 
+// OpenWithLogger is Open with a logger for the diagnostics of the store.
 func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Logger) (*Store, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -304,6 +351,8 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Lo
 	return s, nil
 }
 
+// recover checks the database against the network, restores the active state
+// and removes the data that was never published.
 func (s *Store) recover() error {
 	var fingerprint bytes.Buffer
 	fingerprint.WriteString("GLB5:2")
@@ -313,6 +362,7 @@ func (s *Store) recover() error {
 			return err
 		}
 	}
+	// Version 1 databases did not record intents. They are upgraded below.
 	legacy := false
 	stored, err := s.get([]byte("network"))
 	if errors.Is(err, ErrMissing) {
@@ -336,6 +386,7 @@ func (s *Store) recover() error {
 	} else if !bytes.Equal(stored, fingerprint.Bytes()) {
 		return ErrNetwork
 	}
+	// Load the marker that selects the active generation.
 	p, err := s.get([]byte("current"))
 	if err == nil {
 		if len(p) != 1+state.MetadataSize || p[0] > 1 {
@@ -356,6 +407,7 @@ func (s *Store) recover() error {
 	if err != nil {
 		return err
 	}
+	// Load the intents of stored blocks that were not activated.
 	if err = s.scan([]byte{'J'}, func(k, v []byte) error {
 		if len(k) != 65 || len(v) != 8 {
 			return blockfile.ErrCorrupt
@@ -373,6 +425,7 @@ func (s *Store) recover() error {
 	if !s.initialized && len(s.intents) != 0 {
 		return fmt.Errorf("activation intents without current: %w", blockfile.ErrCorrupt)
 	}
+	// The tip is active, so it cannot have an intent.
 	for id := range s.intents {
 		if id == s.tip {
 			return fmt.Errorf("current tip %x still has an activation intent: %w", id, blockfile.ErrCorrupt)
@@ -388,6 +441,8 @@ func (s *Store) recover() error {
 			return err
 		}
 	}
+	// Read every block record. Collect the end of each segment, the space
+	// used and the bodies that do not belong to the active chain.
 	endsCheck, revCheck := map[uint64]uint64{}, map[uint64]uint64{}
 	ends, rev := map[uint64]blockfile.Ref{}, map[uint64]blockfile.Ref{}
 	candidates := make(map[Hash]struct{})
@@ -412,6 +467,8 @@ func (s *Store) recover() error {
 		for _, u := range r.Undo {
 			trackLast(rev, u)
 		}
+		// The upgrade creates the intents for blocks that outrank the current
+		// tip.
 		if legacy && s.initialized && (bytes.Compare(r.Work[:], current.Work[:]) > 0 || r.Work == current.Work && r.Header.Height > current.Header.Height) {
 			s.sequence++
 			if e = s.setDurable("recover intent", key('J', hash), binary.BigEndian.AppendUint64(nil, s.sequence), 0); e != nil {
@@ -468,9 +525,12 @@ func (s *Store) recover() error {
 		}
 		s.recovered = v
 	}
+	// What is left has a body but is not in the active height map.
 	for id := range candidates {
 		s.alternatives[id] = s.live[id]
 	}
+	// Add up the live records of each segment. If the sum is lower than the
+	// segment end, it has gaps to recover.
 	for _, r := range s.live {
 		endsCheck[r.body.File] += r.body.Length + blockfile.HeaderSize
 		for _, u := range r.undo {
@@ -495,9 +555,11 @@ func (s *Store) recover() error {
 			s.dirty[segment{true, n}] = true
 		}
 	}
+	// Trim the segments only now that the database is known to be consistent.
 	if err = blockfile.RecoverBoth(s.files, s.undo, bodyEnds, undoEnds); err != nil {
 		return err
 	}
+	// The other generation is a former one or an unfinished build.
 	if err = s.discard(1 - s.generation); err != nil {
 		return err
 	}
@@ -520,6 +582,7 @@ func trackLast(last map[uint64]blockfile.Ref, r blockfile.Ref) {
 	}
 }
 
+// publishedEnds returns the end of the published data in each segment.
 func publishedEnds(f *blockfile.Files, last map[uint64]blockfile.Ref) (map[uint64]uint64, error) {
 	ends := make(map[uint64]uint64, len(last))
 	for n, r := range last {
@@ -532,6 +595,8 @@ func publishedEnds(f *blockfile.Files, last map[uint64]blockfile.Ref) (map[uint6
 	return ends, nil
 }
 
+// Close stops the pending work and closes the database. It returns the
+// persistence error if there was one.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -555,6 +620,8 @@ func (s *Store) Close() error {
 // immediately restart reclamation. The reserve itself is never spent on copies.
 const spaceMargin = 16 * config.MiB
 
+// volumeState tracks the free space of the volume and the space requested by
+// the last write that did not fit.
 type volumeState struct {
 	free, needed uint64
 	low          bool
@@ -562,12 +629,16 @@ type volumeState struct {
 	blockedErr   error
 }
 
+// reserve returns the free space that writes must not use, in bytes.
 func (s *Store) reserve() uint64 { return s.cfg.MinFreeDiskGiB * config.GiB }
 
+// fits reports whether n more bytes leave the reserve intact, using the last
+// measurement.
 func (s *Store) fits(n uint64) bool {
 	return s.volume.free >= s.reserve() && s.volume.free-s.reserve() >= n
 }
 
+// requestSpace records a write that did not fit, so that pruning frees space.
 func (s *Store) requestSpace(n uint64) {
 	v := &s.volume
 	if !v.low || n > v.needed {
@@ -578,6 +649,8 @@ func (s *Store) requestSpace(n uint64) {
 	}
 }
 
+// measureSpace updates the free space and decides whether pruning must
+// continue.
 func (s *Store) measureSpace() error {
 	if s.cfg.PruneGiB == 0 && s.reserve() == 0 && !s.volume.low {
 		return nil
@@ -607,10 +680,12 @@ func (s *Store) CheckPressure() error {
 	return s.measureSpace()
 }
 
+// spaceError builds an ErrSpace error with the current measurements.
 func (s *Store) spaceError(reason string, needed uint64) error {
 	return fmt.Errorf("%w: %s (available %d, reserve %d, required %d bytes)", blockfile.ErrSpace, reason, s.volume.free, s.reserve(), needed)
 }
 
+// checkSpace verifies before a write that n bytes fit.
 func (s *Store) checkSpace(n uint64) error {
 	if s.cfg.PruneGiB == 0 && s.reserve() == 0 {
 		return nil
@@ -653,6 +728,7 @@ func (s *Store) commitDurable(operation string, batch *pebble.Batch, needed uint
 	return nil
 }
 
+// setDurable writes one key in its own synced batch.
 func (s *Store) setDurable(operation string, key, value []byte, needed uint64) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
@@ -662,6 +738,7 @@ func (s *Store) setDurable(operation string, key, value []byte, needed uint64) e
 	return s.commitDurable(operation, batch, needed, nil)
 }
 
+// deleteDurable deletes one key in its own synced batch.
 func (s *Store) deleteDurable(operation string, key []byte) error {
 	batch := s.db.NewBatch()
 	defer batch.Close()
@@ -687,10 +764,12 @@ type appendCheckpoint struct {
 	segmentKnown, segmentSide bool
 }
 
+// checkpointAppends records the append position of both families.
 func (s *Store) checkpointAppends() appendCheckpoint {
 	return appendCheckpoint{s.files.Checkpoint(), s.undo.Checkpoint(), s.segmentKnown, s.segmentSide}
 }
 
+// abortAppends removes the records appended by a failed operation.
 func (s *Store) abortAppends(c appendCheckpoint) error {
 	s.appendRollback = &c
 	err := s.retryAppendRollback()
@@ -702,6 +781,7 @@ func (s *Store) abortAppends(c appendCheckpoint) error {
 	return err
 }
 
+// retryAppendRollback completes a cleanup that failed earlier.
 func (s *Store) retryAppendRollback() error {
 	c := s.appendRollback
 	if c == nil {
@@ -722,10 +802,12 @@ type Frame struct {
 	b   block.Block
 }
 
+// DecodeFrame decodes a frame with the compiled rules.
 func DecodeFrame(raw []byte) (*Frame, error) {
 	return DecodeFrameWithRules(raw, block.DefaultRules())
 }
 
+// DecodeFrameWithRules copies and decodes a frame with explicit rules.
 func DecodeFrameWithRules(raw []byte, rules block.Rules) (*Frame, error) {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return nil, block.ErrFormat
@@ -737,6 +819,7 @@ func DecodeFrameWithRules(raw []byte, rules block.Rules) (*Frame, error) {
 	return f, nil
 }
 
+// Header, Hash and CheckHash give access to the decoded header.
 func (f *Frame) Header() block.Header { return f.b.Header }
 func (f *Frame) Hash() Hash           { return f.b.Hash }
 func (f *Frame) CheckHash() error     { return f.b.CheckHash() }
@@ -746,6 +829,7 @@ func (f *Frame) Verify(id block.ChainID, rules block.Rules) error {
 	return f.b.VerifyWithRules(id, rules)
 }
 
+// Validate runs the complete validation without decoding the frame again.
 func (f *Frame) Validate(v *validation.Validator, parent *state.View, now uint64) validation.Result {
 	return v.ValidateBlock(parent, &f.b, now)
 }
@@ -768,10 +852,13 @@ func (s *Store) Stage(b *block.Block, parent, next *state.View, complete bool) e
 	return s.stage(b, nil, parent, next, complete)
 }
 
+// stage is the common path of Save, Stage and StageFrame.
 func (s *Store) stage(b *block.Block, raw []byte, parent, next *state.View, complete bool) error {
 	return s.stageWith(b, raw, parent, next, complete, nil)
 }
 
+// stageWith appends the missing data, then publishes the references in a
+// single synced batch. The commit parameter lets tests simulate failures.
 func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, complete bool, commit func(*pebble.Batch, *pebble.WriteOptions) error) (result error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -784,6 +871,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	if b == nil || next == nil || next.Config() != s.net || next.Tip() != b.Hash {
 		return ErrNetwork
 	}
+	// Without the original bytes, encode the block again.
 	if raw == nil {
 		var err error
 		raw, err = b.MarshalWithRules(block.RulesFor(s.net))
@@ -792,6 +880,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 		}
 	}
 	r, err := s.record(b.Hash)
+	// A known block may only need its undo data or an intent.
 	fresh := errors.Is(err, ErrMissing)
 	if err != nil && !fresh {
 		return err
@@ -809,7 +898,10 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	if e != nil && !errors.Is(e, ErrMissing) {
 		return e
 	}
+	// A complete unit that is not active yet needs an intent, so that a
+	// restart can finish the activation.
 	intent := complete && s.initialized && active != b.Hash && s.intents[b.Hash] == 0
+	// Everything is already stored.
 	if !intent && !fresh && r.Body.Length != 0 && (parent == nil || len(r.Undo) != 0) {
 		if complete {
 			if err = s.dropLocal(b.Hash); err != nil {
@@ -857,6 +949,8 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 				result = errors.Join(result, s.abortAppends(c))
 			}
 		}()
+		// Keep active and alternative blocks in different segments. This
+		// makes it easier to free the segments of abandoned branches.
 		side := b.Header.PreviousBlockHash != s.tip
 		if !s.segmentKnown || side != s.segmentSide || b.Header.Height == 0 {
 			s.files.Rotate()
@@ -870,6 +964,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 			return s.writeError(err, required)
 		}
 	}
+	// Large undo data is split into several records.
 	for len(data) > 0 {
 		n := min(len(data), config.MaxUndoFileSize-blockfile.HeaderSize)
 		ref, e := s.undo.AppendMeasured(data[:n], &s.persistence.Undo)
@@ -919,6 +1014,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 			s.cursor.added[b.Hash] = true
 		}
 	}
+	// The commit is durable. Update the state in memory.
 	s.revision.Add(1)
 	if complete && waiting {
 		s.forgetLocal(b.Hash)
@@ -939,6 +1035,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	return nil
 }
 
+// Pending returns the blocks with an activation intent, oldest first.
 func (s *Store) Pending() []Hash {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -950,6 +1047,7 @@ func (s *Store) Pending() []Hash {
 	return ids
 }
 
+// Resolve deletes an intent that is no longer needed.
 func (s *Store) Resolve(id Hash) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -977,6 +1075,8 @@ type Usage struct {
 	PendingSegments                                  int
 }
 
+// Usage measures the space used by the store. It reads the directory of
+// segments, so it is slower than the other queries.
 func (s *Store) Usage() (Usage, error) {
 	s.mu.RLock()
 	if s.db == nil {

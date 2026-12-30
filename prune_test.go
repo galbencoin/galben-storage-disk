@@ -1,3 +1,5 @@
+// Pruning, compaction and recovery after a process is killed.
+
 package disk
 
 import (

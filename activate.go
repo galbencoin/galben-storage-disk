@@ -14,6 +14,7 @@ import (
 	"galben.org/node/internal/storage/blockfile"
 )
 
+// commitBuild commits part of a generation and measures it.
 func (s *Store) commitBuild(batch *pebble.Batch) error {
 	start := time.Now()
 	err := s.commitDurable("build generation", batch, 0, nil)
@@ -22,6 +23,7 @@ func (s *Store) commitBuild(batch *pebble.Batch) error {
 	return err
 }
 
+// discard deletes the state and height map of a generation.
 func (s *Store) discard(g byte) error {
 	b := s.db.NewBatch()
 	defer b.Close()
@@ -54,6 +56,8 @@ func (s *Store) quarantine(err error) error {
 	return failure
 }
 
+// storeRecord adds the new value of a state entry, or its deletion, to a
+// batch.
 func storeRecord(b *pebble.Batch, g byte, r state.Record) error {
 	k := append([]byte{'D' + g}, r.Key...)
 	if !r.Present {
@@ -69,6 +73,8 @@ func (s *Store) Activate(previous Hash, v *state.View) error {
 	return s.activate(previous, v, nil)
 }
 
+// activate chooses the cheapest way to reach the new state and publishes it
+// with one commit.
 func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch, *pebble.WriteOptions) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -94,6 +100,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	g := s.generation
 	var alternatives map[Hash]liveRecord
 	var delta *forkDelta
+	// The new tip does not extend the current one, so this is a
+	// reorganization.
 	if s.initialized && tip.Header.PreviousBlockHash != previous {
 		delta, err = s.planFork(v.Tip())
 		if err != nil {
@@ -102,6 +110,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	}
 	batch := s.db.NewBatch()
 	defer func() { batch.Close() }()
+	// Extension: write only the entries changed by the block.
 	if s.initialized && tip.Header.PreviousBlockHash == previous {
 		for _, k := range v.ChangedKeys() {
 			if err = storeRecord(batch, g, v.Record(k)); err != nil {
@@ -113,6 +122,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 			return err
 		}
 	} else if delta != nil {
+		// Short fork: write the entries touched by either branch, and correct
+		// the height map.
 		for k := range delta.keys {
 			if err = storeRecord(batch, g, v.Record(k)); err != nil {
 				return err
@@ -131,6 +142,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 			}
 		}
 	} else {
+		// Long fork or first activation: build the complete state in the
+		// other generation.
 		g = 1 - g
 		alternatives = make(map[Hash]liveRecord)
 		for id, r := range s.live {
@@ -141,6 +154,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 		}
 		// The inactive generation holds rows after a switch or a failed build.
 		s.stale = s.initialized
+		// Commit in parts of about 16 MiB to limit the memory used.
 		flush := func() error {
 			if batch.Len() < 16<<20 {
 				return nil
@@ -184,6 +198,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 			}
 		}
 	}
+	// From here on, the final batch. The tip stops waiting for activation.
 	if _, waiting := s.locals[v.Tip()]; waiting {
 		if err = batch.Delete(key('L', v.Tip()), nil); err != nil {
 			return err
@@ -192,6 +207,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	if err = batch.Delete(key('J', v.Tip()), nil); err != nil {
 		return err
 	}
+	// This marker makes everything above visible.
 	marker := append([]byte{g}, v.Metadata()...)
 	if err = batch.Set([]byte("current"), marker, nil); err != nil {
 		return err
@@ -207,6 +223,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	if err != nil {
 		return err
 	}
+	// The switch is durable. Update the state in memory.
 	start = time.Now()
 	s.recovered = nil
 	if alternatives != nil {
@@ -241,6 +258,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	return nil
 }
 
+// Restore returns the state of the active tip. The first call after Open
+// returns the view that the recovery already loaded.
 func (s *Store) Restore() (*state.View, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -262,6 +281,7 @@ func (s *Store) Restore() (*state.View, error) {
 	if len(meta) != 1+state.MetadataSize || meta[0] != s.generation || Hash(meta[9:73]) != s.tip {
 		return nil, blockfile.ErrCorrupt
 	}
+	// The amounts of the state are 16-byte values.
 	v, err := s.restore(meta[1:], func(visit func(state.Record) error) error {
 		return s.scan([]byte{'D' + s.generation}, func(k, data []byte) error {
 			if len(data) != 16 {
@@ -276,6 +296,8 @@ func (s *Store) Restore() (*state.View, error) {
 	return v, err
 }
 
+// restore rebuilds a view from the height map and the state entries. It reads
+// the heights with one iterator, which is faster than a lookup for each one.
 func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) (*state.View, error) {
 	prefix := 'H' + s.generation
 	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix}, UpperBound: []byte{prefix + 1}})
@@ -306,6 +328,9 @@ func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) 
 	return v, errors.Join(err, it.Close())
 }
 
+// forkDelta describes a short reorganization: blocks to detach and attach,
+// from the tip down, the common height and the state keys that either branch
+// changes.
 type forkDelta struct {
 	detached, attached []Hash
 	fork               uint64
@@ -319,6 +344,7 @@ func (s *Store) planFork(target Hash) (*forkDelta, error) {
 	remaining := uint64(8 << 20)
 	d := &forkDelta{keys: make(map[string]struct{})}
 	a, b := s.tip, target
+	// Walk back from both tips to the common ancestor.
 	for a != b {
 		left, lok := s.live[a]
 		right, rok := s.live[b]
@@ -337,6 +363,7 @@ func (s *Store) planFork(target Hash) (*forkDelta, error) {
 	if !ok {
 		return nil, nil
 	}
+	// The undo data of both paths names every key that can differ.
 	d.fork = common.height
 	for _, path := range [][]Hash{d.detached, d.attached} {
 		for i, id := range path {

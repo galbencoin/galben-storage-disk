@@ -87,11 +87,85 @@ If the reference to the last record of a segment does not match the record heade
 
 `Open` still fails if the database, the active heights or the state are inconsistent, or if a segment is missing or too short. That data has no local copy. Check the disk, keep the directory for diagnosis and synchronize again with an empty data directory.
 
+## Flow
+
+```text
+Open
+  -> check the network fingerprint
+  -> read intents, block records and the active height map
+  -> restore and audit the active state
+  -> trim unpublished bytes, rebuild indexes if their options changed
+
+store a block:  StageFrame -> append body and undo data -> sync
+                -> one batch: record, intent and index rows
+activate a tip: Activate -> one batch: state changes, height map and "current"
+                (long forks build the other generation first)
+prune:          PruneStep -> remove records -> compact segments -> delete files
+```
+
+The two commits are independent. A stored block with an intent survives a crash, and the ledger activates it after the next `Open`.
+
+## Ports and adapters
+
+| Port | Direction | Adapter |
+| --- | --- | --- |
+| Pebble (`github.com/cockroachdb/pebble/v2`) | Outbound | Records, state and indexes in `database/` |
+| `galben-storage-blockfile` | Outbound | Segments in `blocks/` and `undo/` |
+| `state.Restore` functions | Implemented | `restore` in `activate.go` reads headers and state entries for it |
+| Pebble logger | Implemented | `pebbleLogger` in `logging.go` forwards the severity to `log/slog` without the original text |
+
+| Consumer | Uses |
+| --- | --- |
+| `galben-ledger` | Owner of the store. It also installs `ProtectHistory`, `SaveLocal` and `DropLocal` as hooks of `validation.Pending`. |
+| `galben-p2p-service` | Decodes frames with `DecodeFrameWithRules` and recognizes the storage errors |
+| `galben-node` | Recognizes the storage errors and passes `MovementCursor` through |
+
+`galben-storage` defines the port for in-memory views. This module does not implement it.
+
+## Example
+
+```go
+package disk_test
+
+import (
+	"errors"
+
+	"galben.org/node/internal/config"
+	"galben.org/node/internal/protocol"
+	"galben.org/node/internal/storage/disk"
+)
+
+// activeTip opens an existing store and reads the frame of its active tip.
+func activeTip(cfg config.Config, net protocol.NetworkConfig) (raw []byte, err error) {
+	store, err := disk.Open(cfg, net)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, store.Close()) }()
+	view, err := store.Restore()
+	if err != nil {
+		return nil, err // disk.ErrMissing for a new directory
+	}
+	return store.Block(view.Tip())
+}
+```
+
+Only one process can open a data directory at a time.
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
 - The Pebble version pinned in `go.mod`.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

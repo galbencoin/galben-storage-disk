@@ -9,6 +9,8 @@ import (
 // contents. Preserve severity without exporting its unrestricted payloads.
 type pebbleLogger struct{ logger *slog.Logger }
 
+// Infof, Errorf and Fatalf implement the logger interface of Pebble. Fatalf
+// must not return, because Pebble cannot continue after that call.
 func (l pebbleLogger) Infof(string, ...interface{}) {
 	l.logger.Debug("Database diagnostic")
 }
