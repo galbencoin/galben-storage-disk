@@ -42,6 +42,13 @@ func check(t *testing.T, err error) {
 	}
 }
 
+// testSettings returns small storage settings for a directory.
+func testSettings(dir string) config.Settings {
+	s, _ := config.Defaults()
+	s.DataDir, s.MinFreeDiskGiB, s.DBCacheMiB = dir, 0, 4
+	return s
+}
+
 // Open opens a store without a logger.
 func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
 	return OpenWithLogger(c, net, nil)
@@ -89,7 +96,9 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	g := must(genesis.CreateGenesisBlock(id, 0, key))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"}))
+	settings := testSettings(t.TempDir())
+	settings.TxIndex, settings.AddressIndex, settings.PruneGiB = true, true, 5
+	c := must(settings.Resolve())
 	s := must(Open(c, net))
 	defer func() { s.Close() }()
 	v := must(genesis.InitializeGenesisState(net, must(g.MarshalBinary())))
@@ -1179,7 +1188,9 @@ func TestHistoryCrashWorker(t *testing.T) {
 	check(t, g.UnmarshalBinary(must(os.ReadFile(filepath.Join(dir, "genesis.bin")))))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: block.ChainID{1}, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 1000, DifficultyGrowthInterval: 105120}}
 	net.Consensus.BaseDifficulty = 2
-	cfg := must(config.Load(map[string]string{"GALBEN_DATA_DIR": dir, "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"}))
+	settings := testSettings(dir)
+	settings.TxIndex, settings.AddressIndex, settings.PruneGiB = true, true, 5
+	cfg := must(settings.Resolve())
 	store := must(Open(cfg, net))
 	parent := must(store.Restore())
 	frame := must(DecodeFrame(must(os.ReadFile(filepath.Join(dir, "frame.bin")))))

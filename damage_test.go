@@ -47,14 +47,14 @@ type branch struct {
 	views  []*state.View
 }
 
-func setupDamage(t *testing.T, options map[string]string) *damageFixture {
+func setupDamage(t *testing.T, indexes bool, pruneGiB uint64) *damageFixture {
 	key := must(identity.GenerateKey())
 	id := block.ChainID{1}
 	g := must(genesis.CreateGenesisBlock(id, 0, key))
 	net := protocol.NetworkConfig{Mode: protocol.CompiledNetworkMode, ChainID: id, GenesisBlockHash: g.Hash, Consensus: protocol.Consensus{BaseDifficulty: 2, DifficultyGrowthInterval: 105120}}
-	settings := map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}
-	maps.Copy(settings, options)
-	cfg := must(config.Load(settings))
+	settings := testSettings(t.TempDir())
+	settings.TxIndex, settings.AddressIndex, settings.PruneGiB = indexes, indexes, pruneGiB
+	cfg := must(settings.Resolve())
 	ctx := g.Header.Context(id)
 	return &damageFixture{key, net, cfg, g, must(genesis.InitializeGenesisState(net, must(g.MarshalBinary()))), must(ctx.Hash(g.Body[0])), must(validation.New(cfg.Validation))}
 }
@@ -224,7 +224,7 @@ func editRecord(t *testing.T, s *Store, id Hash, edit func(*Record)) {
 }
 
 func TestStoreDirectories(t *testing.T) {
-	f := setupDamage(t, nil)
+	f := setupDamage(t, false, 0)
 	s := f.open(t, branch{})
 	var names []string
 	for _, entry := range must(os.ReadDir(s.root)) {
@@ -236,7 +236,7 @@ func TestStoreDirectories(t *testing.T) {
 }
 
 func TestInconsistentReferenceKeepsBytes(t *testing.T) {
-	f := setupDamage(t, nil)
+	f := setupDamage(t, false, 0)
 	chain := f.mine(t, 2, f.key)
 	for _, scenario := range []string{"genesis", "body", "undo"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -300,7 +300,8 @@ func TestInconsistentReferenceKeepsBytes(t *testing.T) {
 }
 
 func TestTransactionChecksEveryByte(t *testing.T) {
-	f := setupDamage(t, map[string]string{"GALBEN_TX_INDEX": "true"})
+	f := setupDamage(t, false, 0)
+	f.cfg.TxIndex = true
 	ctx := transaction.Context{ChainID: f.net.ChainID}
 	pay := func(address byte) transaction.Recipient {
 		return transaction.Recipient{RecipientAddress: identity.Address{address}, Amount: must(monetary.ParseGLB("0.01"))}
@@ -366,7 +367,7 @@ func TestTransactionChecksEveryByte(t *testing.T) {
 }
 
 func TestIndexRebuildReserve(t *testing.T) {
-	f := setupDamage(t, nil)
+	f := setupDamage(t, false, 0)
 	chain := f.mine(t, 3, f.key)
 	for _, options := range [][2]bool{{true, false}, {false, true}, {true, true}} {
 		f.cfg.DataDir = t.TempDir()
@@ -423,9 +424,8 @@ func TestIndexRebuildReserve(t *testing.T) {
 }
 
 func TestDamagedBodyPruning(t *testing.T) {
-	indexed := map[string]string{"GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"}
 	t.Run("indexed victim", func(t *testing.T) {
-		f := setupDamage(t, indexed)
+		f := setupDamage(t, true, 5)
 		chain := f.mine(t, 8, f.key)
 		reference := f.open(t, chain)
 		limit := reference.used / 2
@@ -448,7 +448,7 @@ func TestDamagedBodyPruning(t *testing.T) {
 		}
 	})
 	t.Run("low volume", func(t *testing.T) {
-		f := setupDamage(t, indexed)
+		f := setupDamage(t, true, 5)
 		chain := f.mine(t, 6, f.key)
 		s := f.open(t, chain)
 		s.cfg.MinFreeDiskGiB = 1
@@ -468,7 +468,7 @@ func TestDamagedBodyPruning(t *testing.T) {
 		check(t, must(s.Restore()).Audit())
 	})
 	t.Run("unreadable segment", func(t *testing.T) {
-		f := setupDamage(t, indexed)
+		f := setupDamage(t, true, 5)
 		chain := f.mine(t, 4, f.key)
 		s := f.open(t, chain)
 		path := s.segmentPath(false, must(s.Record(chain.ids[0])).Body)
@@ -483,7 +483,7 @@ func TestDamagedBodyPruning(t *testing.T) {
 		check(t, s.prune(1, nil))
 	})
 	t.Run("survivor", func(t *testing.T) {
-		f := setupDamage(t, indexed)
+		f := setupDamage(t, true, 5)
 		chain := f.mine(t, 8, f.key)
 		s := f.open(t, chain)
 		s.files.Rotate()
@@ -512,7 +512,7 @@ func TestDamagedBodyPruning(t *testing.T) {
 }
 
 func TestRepairBoundaries(t *testing.T) {
-	f := setupDamage(t, map[string]string{"GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true"})
+	f := setupDamage(t, true, 0)
 	chain := f.mine(t, 3, f.key)
 	id := chain.ids[1]
 	frame := must(DecodeFrame(chain.frames[1]))
@@ -577,7 +577,7 @@ func TestRepairBoundaries(t *testing.T) {
 }
 
 func TestIndexRebuildSkipsDamage(t *testing.T) {
-	f := setupDamage(t, nil)
+	f := setupDamage(t, false, 0)
 	chain := f.mine(t, 5, f.key)
 	f.cfg.TxIndex, f.cfg.AddressIndex = true, true
 	want := rowsOf(t, f.open(t, chain), 'T', 'A')
@@ -620,7 +620,7 @@ func TestIndexRebuildSkipsDamage(t *testing.T) {
 
 // Settle a block while a search for its rows or a compaction is suspended.
 func TestRepairDuringPruning(t *testing.T) {
-	f := setupDamage(t, map[string]string{"GALBEN_TX_INDEX": "true", "GALBEN_ADDRESS_INDEX": "true", "GALBEN_PRUNE_GIB": "5"})
+	f := setupDamage(t, true, 5)
 	chain := f.mine(t, 6, f.key)
 	for turn := range 24 {
 		f.cfg.DataDir = t.TempDir()
@@ -665,7 +665,7 @@ func TestRepairDuringPruning(t *testing.T) {
 }
 
 func TestDamagedUndoData(t *testing.T) {
-	f := setupDamage(t, nil)
+	f := setupDamage(t, false, 0)
 	chain := f.mine(t, 3, f.key)
 	side := f.mine(t, 4, must(identity.GenerateKey()))
 	for _, family := range []string{"active", "candidate"} {
@@ -722,7 +722,7 @@ func TestDamagedUndoData(t *testing.T) {
 }
 
 func TestInactiveGenerationRemoved(t *testing.T) {
-	f := setupDamage(t, nil)
+	f := setupDamage(t, false, 0)
 	// More than 32 steps force a new generation.
 	chain := f.mine(t, 17, f.key)
 	side := f.mine(t, 18, must(identity.GenerateKey()))

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"galben.org/node/internal/block"
-	"galben.org/node/internal/config"
 	"galben.org/node/internal/protocol"
 )
 
@@ -18,7 +17,7 @@ func TestRuntimeRulesKeepDatabaseFormat(t *testing.T) {
 	net.Rules = block.DefaultRules()
 	net.Rules.ASRWindow = 3
 	net.Rules.MinimumBlockInterval = 2
-	c := must(config.Load(map[string]string{"GALBEN_DATA_DIR": t.TempDir(), "GALBEN_MIN_FREE_DISK_GIB": "0", "GALBEN_DB_CACHE_MIB": "4"}))
+	c := must(testSettings(t.TempDir()).Resolve())
 	// GLB5:2, testnet mode, 32-byte chain ID, 64-byte genesis hash,
 	// then the two big-endian uint64 difficulty parameters.
 	legacy := []byte("GLB5:2")
