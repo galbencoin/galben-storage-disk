@@ -72,13 +72,6 @@ type PruneStats struct {
 	Blocked                                       string
 }
 
-// PruneStats returns the current counters.
-func (s *Store) PruneStats() PruneStats {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.stats
-}
-
 // pruneBatch is the number of entries examined before releasing the lock.
 const pruneBatch = 256
 
@@ -207,22 +200,6 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 		s.blockedLimit, s.blockedRevision = limit, c.revision
 	}
 	return more, c.err
-}
-
-// Prune runs steps until there is no more work or busy returns true.
-func (s *Store) Prune(busy func() bool) error {
-	return s.prune(s.cfg.PruneGiB*config.GiB, busy)
-}
-
-// prune is Prune with an explicit limit.
-func (s *Store) prune(limit uint64, busy func() bool) error {
-	for busy == nil || !busy() {
-		more, err := s.pruneStep(limit, false)
-		if err != nil || !more {
-			return err
-		}
-	}
-	return nil
 }
 
 // ProtectHistory retains the path from a validated candidate's parent to
@@ -476,11 +453,9 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 	return s.compact(b)
 }
 
-// drop removes the body and undo data of a block.
-func (s *Store) drop(id Hash) error { return s.dropRows(id, nil) }
-
-// dropRows needs the body to derive its index rows, unless the caller already
-// found them with indexRows. ErrDamaged requests that search.
+// dropRows removes the body and undo data of a block. It needs the body to
+// derive its index rows, unless the caller already found them with indexRows.
+// ErrDamaged requests that search.
 func (s *Store) dropRows(id Hash, rows [][]byte) error {
 	r, err := s.record(id)
 	if err != nil {

@@ -227,7 +227,7 @@ func (s *Store) ensureIndexes() error {
 			return e
 		}
 		if len(skipped) != 0 {
-			// Without the marker the next Open repeats the rebuild, unless every
+			// Without the marker the next start repeats the rebuild, unless every
 			// skipped body is repaired or pruned before.
 			s.unindexed = skipped
 			return nil
@@ -308,42 +308,22 @@ var (
 )
 
 // MovementCursor identifies the last returned active entry. Pass it back
-// unchanged for the same address and direction. It holds no database snapshot.
+// unchanged for the same address. It holds no database snapshot.
 type MovementCursor struct {
 	Address          state.Address
 	Tip, Block       Hash
 	Height, Revision uint64
 	Offset           uint32
 	ID               state.ID
-	Reverse          bool
 }
 
-// Movements returns all retained active entries, oldest first.
-func (s *Store) Movements(a state.Address) ([]Location, error) {
-	out, _, err := s.movements(a, nil, 0, false)
-	return out, err
-}
-
-// MovementsPage follows Movements order. Start with a nil cursor and stop
-// when the returned cursor is nil. Pruned bodies are absent from both APIs.
-func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int) ([]Location, *MovementCursor, error) {
+// MovementsPage returns the retained active entries of an address, oldest
+// first. Start with a nil cursor and stop when the returned cursor is nil.
+// Pruned bodies are absent.
+func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int) (out []Location, next *MovementCursor, err error) {
 	if limit < 1 || limit > MaxMovementsPerPage {
 		return nil, nil, ErrMovementLimit
 	}
-	return s.movements(a, after, limit, false)
-}
-
-// LatestMovementsPage starts at the newest retained entry for the address.
-func (s *Store) LatestMovementsPage(a state.Address, after *MovementCursor, limit int) ([]Location, *MovementCursor, error) {
-	if limit < 1 || limit > MaxMovementsPerPage {
-		return nil, nil, ErrMovementLimit
-	}
-	return s.movements(a, after, limit, true)
-}
-
-// movements walks the address index in either direction. A limit of zero
-// returns every entry.
-func (s *Store) movements(a state.Address, after *MovementCursor, limit int, reverse bool) (out []Location, next *MovementCursor, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.cfg.AddressIndex {
@@ -355,7 +335,7 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 	}
 	// The cursor is only valid for the same query and the same chain.
 	if after != nil {
-		if after.Address != a || after.Reverse != reverse {
+		if after.Address != a {
 			return nil, nil, ErrInvalidCursor
 		}
 		if after.Tip != s.tip || after.Revision != revision {
@@ -374,14 +354,10 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 		return nil, nil, err
 	}
 	defer func() { err = errors.Join(err, it.Close()) }()
-	start, step := it.First, it.Next
-	if reverse {
-		start, step = it.Last, it.Prev
-	}
 	var valid bool
 	// Resume just after the last entry returned, which must still exist.
 	if after == nil {
-		valid = start()
+		valid = it.First()
 	} else {
 		key := movementKey(a, after.Height, after.Offset, after.ID, after.Block)
 		if !it.SeekGE(key) || !bytes.Equal(it.Key(), key) {
@@ -397,13 +373,13 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 		if e != nil || active != after.Block {
 			return nil, nil, ErrInvalidCursor
 		}
-		valid = step()
+		valid = it.Next()
 	}
 	// Consecutive rows often share the height, so remember the active hash.
 	var height uint64
 	var active Hash
 	var known bool
-	for ; valid; valid = step() {
+	for ; valid; valid = it.Next() {
 		k := it.Key()[len(prefix):]
 		if len(k) != 12+len(state.ID{})+len(Hash{}) {
 			return nil, nil, blockfile.ErrCorrupt
@@ -430,9 +406,9 @@ func (s *Store) movements(a state.Address, after *MovementCursor, limit int, rev
 			continue
 		}
 		// Look ahead by one active row so the last full page needs no retry.
-		if limit > 0 && len(out) == limit {
+		if len(out) == limit {
 			last := out[len(out)-1]
-			return out, &MovementCursor{Address: a, Tip: s.tip, Block: last.Block, Height: last.Height, Revision: revision, Offset: last.Offset, ID: last.ID, Reverse: reverse}, nil
+			return out, &MovementCursor{Address: a, Tip: s.tip, Block: last.Block, Height: last.Height, Revision: revision, Offset: last.Offset, ID: last.ID}, nil
 		}
 		value, e := it.ValueAndErr()
 		if e != nil {

@@ -42,6 +42,47 @@ func check(t *testing.T, err error) {
 	}
 }
 
+// Open opens a store without a logger.
+func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
+	return OpenWithLogger(c, net, nil)
+}
+
+// Prune runs steps until there is no more work or busy returns true.
+func (s *Store) Prune(busy func() bool) error {
+	return s.prune(s.cfg.PruneGiB*config.GiB, busy)
+}
+
+// prune is Prune with an explicit limit.
+func (s *Store) prune(limit uint64, busy func() bool) error {
+	for busy == nil || !busy() {
+		more, err := s.pruneStep(limit, false)
+		if err != nil || !more {
+			return err
+		}
+	}
+	return nil
+}
+
+// PruneStats returns the current counters.
+func (s *Store) PruneStats() PruneStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stats
+}
+
+// diskBytes returns the total size of the block and undo segments.
+func diskBytes(s *Store) uint64 {
+	var total uint64
+	for _, dir := range []string{"blocks", "undo"} {
+		for _, entry := range must(os.ReadDir(filepath.Join(s.root, dir))) {
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".dat" {
+				total += uint64(must(entry.Info()).Size())
+			}
+		}
+	}
+	return total
+}
+
 func TestBudgetAndMixedSegments(t *testing.T) {
 	key := must(identity.GenerateKey())
 	id := block.ChainID{1}
@@ -70,7 +111,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 				break
 			}
 		}
-		return must(j.Complete(n, v, validator, key, now))
+		return must(j.Seal(n, v, key, now))
 	}
 	for i := range 5 {
 		now := uint64(i * block.MinimumBlockInterval)
@@ -255,7 +296,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 					case "resolve intent":
 						check(t, store.StageFrame(must(DecodeFrame(frames[0])), views[0], views[1], true))
 					case "relocate record":
-						check(t, store.drop(ids[0]))
+						check(t, store.dropRows(ids[0], nil))
 						// Force emergency compaction without violating the reserve.
 						free = store.reserve() + config.MiB
 						store.requestSpace(1)
@@ -391,7 +432,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 			t.Fatal("expected another page")
 		}
 		// Remove a later block so the cursor key itself still exists.
-		check(t, store.drop(ids[1]))
+		check(t, store.dropRows(ids[1], nil))
 		if _, _, err = store.MovementsPage(pay, cursor, 1); !errors.Is(err, ErrCursorExpired) {
 			t.Fatal("cursor survived pruning", err)
 		}
@@ -400,19 +441,20 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		if len(page) != 6 || next != nil || page[2].Height != 3 {
 			t.Fatal("incorrect retained coverage")
 		}
-		_, cursor, err = store.LatestMovementsPage(pay, nil, 1)
+		_, cursor, err = store.MovementsPage(pay, nil, 1)
 		check(t, err)
 		var b block.Block
 		check(t, b.UnmarshalBinary(frames[1]))
 		check(t, store.Save(&b, views[1], views[2]))
-		if _, _, err = store.LatestMovementsPage(pay, cursor, 1); !errors.Is(err, ErrCursorExpired) {
+		if _, _, err = store.MovementsPage(pay, cursor, 1); !errors.Is(err, ErrCursorExpired) {
 			t.Fatal("cursor survived history restoration", err)
 		}
 	})
 	t.Run("legacy address index migration", func(t *testing.T) {
 		store := openHistory(t, 3)
 		cfg := store.cfg
-		old := must(store.Movements(pay))
+		old, _, err := store.MovementsPage(pay, nil, MaxMovementsPerPage)
+		check(t, err)
 		legacy := append(append([]byte{'A'}, pay[:]...), old[0].Block[:]...)
 		legacy = append(legacy, old[0].ID[:]...)
 		check(t, store.db.DeleteRange([]byte{'A'}, []byte{'B'}, pebble.Sync))
@@ -543,7 +585,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		check(t, store.Activate(views[4].Tip(), views[2]))
 		parent := views[4]
 		now := uint64(4 * block.MinimumBlockInterval)
-		q := validator.NewPending(func() uint64 { return now })
+		q := validator.NewPendingWithTimeout(func() uint64 { return now }, 0)
 		q.SetHistoryProtector(store.ProtectHistory)
 		sibling := mine(parent, must(identity.GenerateKey()), now)
 		for _, raw := range [][]byte{frames[4], sibling} {
@@ -632,8 +674,8 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 			}
 			return free, nil
 		}, true)
-		before := must(store.Usage())
-		if before.LiveBytes >= cfg.PruneGiB*config.GiB {
+		before := diskBytes(store)
+		if store.used >= cfg.PruneGiB*config.GiB {
 			t.Fatal("fixture exceeds quota")
 		}
 		revision := store.PruneRevision()
@@ -644,7 +686,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		if err := store.Save(&b, views[3], views[4]); !errors.Is(err, blockfile.ErrSpace) {
 			t.Fatal("forecast ignored", err)
 		}
-		if store.PruneRevision() == revision || must(store.Usage()).SegmentBytes != before.SegmentBytes {
+		if store.PruneRevision() == revision || diskBytes(store) != before {
 			t.Fatal("missing wakeup or partial append")
 		}
 		check(t, store.Prune(nil))
@@ -682,7 +724,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 					return out
 				}
 				bodyBefore, undoBefore := inventory("blocks"), inventory("undo")
-				usageBefore := must(store.Usage())
+				liveBefore, segmentsBefore := store.used, diskBytes(store)
 				indexBefore := indexSnapshot(t, store)
 				frame := must(DecodeFrame(frames[2]))
 				for range 3 {
@@ -712,8 +754,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 					if !maps.Equal(inventory("blocks"), bodyBefore) || !maps.Equal(inventory("undo"), undoBefore) {
 						t.Fatal("unpublished bytes survived failed append")
 					}
-					usage := must(store.Usage())
-					if usage.SegmentBytes != usageBefore.SegmentBytes || usage.LiveBytes != usageBefore.LiveBytes || !maps.Equal(indexSnapshot(t, store), indexBefore) {
+					if diskBytes(store) != segmentsBefore || store.used != liveBefore || !maps.Equal(indexSnapshot(t, store), indexBefore) {
 						t.Fatal("failed write changed durable usage or indexes")
 					}
 					if _, err := store.Record(ids[2]); !errors.Is(err, ErrMissing) || len(store.Pending()) != 0 || must(store.Restore()).Tip() != views[2].Tip() {
@@ -751,7 +792,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		for _, entry := range entries {
 			known[entry.Name()] = true
 		}
-		before := must(store.Usage())
+		before := diskBytes(store)
 		frame := must(DecodeFrame(frames[2]))
 		var obstacle string
 		backup := filepath.Join(t.TempDir(), "unpublished")
@@ -787,7 +828,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		check(t, os.RemoveAll(obstacle))
 		check(t, os.Rename(backup, obstacle))
 		check(t, store.Prune(nil))
-		if store.appendRollback != nil || must(store.Usage()).SegmentBytes != before.SegmentBytes || store.PruneStats().BlocksRemoved != 0 {
+		if store.appendRollback != nil || diskBytes(store) != before || store.PruneStats().BlocksRemoved != 0 {
 			t.Fatal("maintenance did not reclaim the unpublished tail")
 		}
 		check(t, store.StageFrame(frame, views[2], views[3], true))
@@ -812,11 +853,11 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		check(t, store.db.Set(append([]byte{'B'}, id[:]...), must(r.encode()), pebble.Sync))
 		store.track(id, r)
 		store.used += r.Size() - oldSize
-		check(t, store.drop(ids[0]))
+		check(t, store.dropRows(ids[0], nil))
 		store.files.Rotate()
 		store.undo.Rotate()
 		store.segmentKnown = false
-		before := must(store.Usage())
+		before := diskBytes(store)
 		attempts := 0
 		store.available = func(path string) (uint64, error) {
 			if filepath.Base(path) == "undo" {
@@ -833,7 +874,7 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		err := store.relocateRecord(id, &relocating, segment{true, r.Undo[0].File}, store.undo)
 		store.mu.Unlock()
 		store.available = func(string) (uint64, error) { return free, nil }
-		if !errors.Is(err, blockfile.ErrSpace) || attempts != 2 || must(store.Usage()).SegmentBytes != before.SegmentBytes {
+		if !errors.Is(err, blockfile.ErrSpace) || attempts != 2 || diskBytes(store) != before {
 			t.Fatal("partial relocation retained unreferenced bytes", err)
 		}
 		if !bytes.Equal(must(store.Undo(id)), data) || !bytes.Equal(must(store.Block(id)), frames[1]) {
@@ -892,13 +933,13 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 		cfg.MinFreeDiskGiB = 1
 		free := uint64(2 * config.GiB)
 		store := openVolume(t, 3, cfg, func(string) (uint64, error) { return free, nil }, false)
-		check(t, store.drop(ids[0]))
-		before := must(store.Usage())
+		check(t, store.dropRows(ids[0], nil))
+		before := diskBytes(store)
 		free = store.reserve() + 1
 		if err := store.Prune(nil); !errors.Is(err, blockfile.ErrSpace) {
 			t.Fatal("missing compaction diagnostic", err)
 		}
-		if store.PruneStats().ReferencesMoved != 0 || must(store.Usage()).SegmentBytes != before.SegmentBytes {
+		if store.PruneStats().ReferencesMoved != 0 || diskBytes(store) != before {
 			t.Fatal("unfunded compaction started")
 		}
 		free = 2 * config.GiB
@@ -1068,7 +1109,9 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 	if must(s.Record(ids[0])).Header.Height != 1 || must(s.ActiveHash(1)) != ids[0] {
 		t.Fatal("header or height lost")
 	}
-	if len(must(s.Movements(pay))) != 2*(len(s.live)-1) {
+	rows, _, err := s.MovementsPage(pay, nil, MaxMovementsPerPage)
+	check(t, err)
+	if len(rows) != 2*(len(s.live)-1) {
 		t.Fatal("index not pruned")
 	}
 	check(t, s.Close())
@@ -1091,9 +1134,8 @@ func TestBudgetAndMixedSegments(t *testing.T) {
 			t.Fatal("active marked as alternative")
 		}
 	}
-	usage := must(s.Usage())
-	if usage.LiveBytes != s.used || usage.SegmentBytes < usage.LiveBytes {
-		t.Fatal(usage)
+	if size := diskBytes(s); size < s.used {
+		t.Fatal("segments smaller than the live data", size, s.used)
 	}
 	if s.Earliest() != 0 || len(s.Pending()) != 0 {
 		t.Fatal("rehydrated suffix")

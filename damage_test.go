@@ -68,14 +68,14 @@ func (f *damageFixture) mine(t *testing.T, depth int, key *identity.PrivateKey, 
 	pool := mempool.New(f.validator, v, 32*config.MiB)
 	own := identity.DeriveAddress(key.PublicKey())
 	funds := transaction.Recipient{RecipientAddress: own, Amount: must(monetary.ParseGLB("0.1"))}
-	if r := pool.Add(must(transaction.NewGenesisWithdrawal(0, 20, f.source, funds)), 0); r.Status != validation.Valid {
+	if r := pool.AddWithLock(must(transaction.NewGenesisWithdrawal(0, 20, f.source, funds)), 0, nil); r.Status != validation.Valid {
 		t.Fatal(r)
 	}
 	for i := range depth {
 		now := uint64(i) * block.MinimumBlockInterval
 		if i == 1 {
 			for _, tx := range payments {
-				if r := pool.Add(tx, now); r.Status != validation.Valid {
+				if r := pool.AddWithLock(tx, now, nil); r.Status != validation.Valid {
 					t.Fatal(r)
 				}
 			}
@@ -97,7 +97,7 @@ func (f *damageFixture) mine(t *testing.T, depth int, key *identity.PrivateKey, 
 				break
 			}
 		}
-		raw := must(job.Complete(nonce, v, f.validator, key, now))
+		raw := must(job.Seal(nonce, v, key, now))
 		r := f.validator.ValidateBytes(v, raw, now+block.MinimumBlockInterval)
 		if r.Status != validation.Valid {
 			t.Fatal(i, r)
@@ -355,7 +355,7 @@ func TestTransactionChecksEveryByte(t *testing.T) {
 		t.Fatal("transaction types without coverage", seen)
 	}
 	id := must(ctx.Hash(transfer))
-	check(t, s.drop(chain.ids[1]))
+	check(t, s.dropRows(chain.ids[1], nil))
 	if _, err := s.Transaction(id); !errors.Is(err, ErrMissing) {
 		t.Fatal("pruned transaction", err)
 	}
@@ -505,8 +505,8 @@ func TestDamagedBodyPruning(t *testing.T) {
 		}
 		checkUsage(t, s)
 		s = f.reopen(t, s)
-		if usage := must(s.Usage()); !bytes.Equal(must(s.Block(tip)), chain.frames[7]) || usage.PendingSegments != 0 {
-			t.Fatal("repair lost on reopening", usage)
+		if !bytes.Equal(must(s.Block(tip)), chain.frames[7]) || len(s.dirty) != 0 {
+			t.Fatal("repair lost on reopening", len(s.dirty))
 		}
 	})
 }
@@ -708,7 +708,7 @@ func TestDamagedUndoData(t *testing.T) {
 		f.cfg.DataDir = t.TempDir()
 		s := f.open(t, chain)
 		damageUndo(t, s, chain.ids[1])
-		check(t, s.drop(chain.ids[0]))
+		check(t, s.dropRows(chain.ids[0], nil))
 		check(t, s.prune(0, nil))
 		if _, err := s.Undo(chain.ids[1]); !errors.Is(err, ErrMissing) || len(s.dirty) != 0 {
 			t.Fatal("compaction stopped", err, len(s.dirty))

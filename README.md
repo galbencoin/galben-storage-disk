@@ -13,7 +13,7 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 ## Layout
 
-`Open` uses the `mainnet` or `testnet` directory below the configured data directory.
+`OpenWithLogger` uses the `mainnet` or `testnet` directory below the configured data directory.
 
 | Path | Content |
 | --- | --- |
@@ -45,21 +45,21 @@ Integers are big-endian. The active state and height map exist in two generation
 
 ## Durability
 
-A block is synced to its file before the database references it. `Activate` switches the active tip in one atomic commit, for extensions and for reorganizations. If the process stops at any point, the next `Open` recovers the last complete state and removes unreferenced data.
+A block is synced to its file before the database references it. `Activate` switches the active tip in one atomic commit, for extensions and for reorganizations. If the process stops at any point, the next start recovers the last complete state and removes unreferenced data.
 
 A long reorganization builds the other generation and then switches `current`. A later maintenance step removes the former generation.
 
-Pebble ends the process with exit code 1 if it cannot write or sync its log, for example on a full volume. The next `Open` recovers the last complete state. If a commit returns an error instead, the store returns `ErrUncertain` and rejects further operations. Close it and open it again.
+Pebble ends the process with exit code 1 if it cannot write or sync its log, for example on a full volume. The next start recovers the last complete state. If a commit returns an error instead, the store returns `ErrUncertain` and rejects further operations. Close it and open it again.
 
 ## Indexes
 
-The transaction and address indexes are optional and disabled by default. Changing either option rebuilds the indexes on the next `Open`, using the block bodies that are still available. Queries on a disabled index return `ErrIndex`.
+The transaction and address indexes are optional and disabled by default. Changing either option rebuilds the indexes on the next start, using the block bodies that are still available. Queries on a disabled index return `ErrIndex`.
 
-The rebuild respects `MinFreeDiskGiB`. If there is not enough space, `Open` returns `ErrSpace`. Free some space, or disable both indexes, which needs no reserve. If the error arrives before the rebuild starts, restoring the previous options also works.
+The rebuild respects `MinFreeDiskGiB`. If there is not enough space, `OpenWithLogger` returns `ErrSpace`. Free some space, or disable both indexes, which needs no reserve. If the error arrives before the rebuild starts, restoring the previous options also works.
 
 `Transaction` verifies the identifier and the signature of the stored transaction, so it never returns altered data.
 
-`MovementsPage` and `LatestMovementsPage` return up to 256 entries per page for one address. If the tip or the index changes between pages, they return `ErrCursorExpired`, and the query must start again.
+`MovementsPage` returns up to 256 entries per page for one address, oldest first. If the tip or the index changes between pages, it returns `ErrCursorExpired`, and the query must start again.
 
 ## Pruning
 
@@ -83,14 +83,14 @@ Checksums detect altered bodies and undo data when they are read. The error matc
 - **Undo data:** it cannot be downloaded. A reorganization rebuilds the state without it, and `DiscardUndo` or compaction removes the reference.
 - **Other read errors:** they stop the operation and never remove data.
 
-If the reference to the last record of a segment does not match the record header, `Open` keeps the whole segment instead of trimming it.
+If the reference to the last record of a segment does not match the record header, `OpenWithLogger` keeps the whole segment instead of trimming it.
 
-`Open` still fails if the database, the active heights or the state are inconsistent, or if a segment is missing or too short. That data has no local copy. Check the disk, keep the directory for diagnosis and synchronize again with an empty data directory.
+`OpenWithLogger` still fails if the database, the active heights or the state are inconsistent, or if a segment is missing or too short. That data has no local copy. Check the disk, keep the directory for diagnosis and synchronize again with an empty data directory.
 
 ## Flow
 
 ```text
-Open
+OpenWithLogger
   -> check the network fingerprint
   -> read intents, block records and the active height map
   -> restore and audit the active state
@@ -103,7 +103,7 @@ activate a tip: Activate -> one batch: state changes, height map and "current"
 prune:          PruneStep -> remove records -> compact segments -> delete files
 ```
 
-The two commits are independent. A stored block with an intent survives a crash, and the ledger activates it after the next `Open`.
+The two commits are independent. A stored block with an intent survives a crash, and the ledger activates it after the next start.
 
 ## Ports and adapters
 
@@ -137,7 +137,7 @@ import (
 
 // activeTip opens an existing store and reads the frame of its active tip.
 func activeTip(cfg config.Config, net protocol.NetworkConfig) (raw []byte, err error) {
-	store, err := disk.Open(cfg, net)
+	store, err := disk.OpenWithLogger(cfg, net, nil)
 	if err != nil {
 		return nil, err
 	}

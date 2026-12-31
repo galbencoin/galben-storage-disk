@@ -312,13 +312,8 @@ func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
 	return data, nil
 }
 
-// Open opens or creates the store of a network and recovers its last complete
-// state.
-func Open(c config.Config, net protocol.NetworkConfig) (*Store, error) {
-	return OpenWithLogger(c, net, nil)
-}
-
-// OpenWithLogger is Open with a logger for the diagnostics of the store.
+// OpenWithLogger opens or creates the store of a network and recovers its last
+// complete state. The optional logger receives the diagnostics of the store.
 func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Logger) (*Store, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -1066,47 +1061,6 @@ func (s *Store) Resolve(id Hash) error {
 	}
 	s.revision.Add(1)
 	return nil
-}
-
-// Usage separates the pruning charge from segment file lengths and free
-// filesystem space. Only explicit diagnostics enumerate the files.
-type Usage struct {
-	LiveBytes, SegmentBytes, FreeBytes, ReserveBytes uint64
-	PendingSegments                                  int
-}
-
-// Usage measures the space used by the store. It reads the directory of
-// segments, so it is slower than the other queries.
-func (s *Store) Usage() (Usage, error) {
-	s.mu.RLock()
-	if s.db == nil {
-		s.mu.RUnlock()
-		return Usage{}, ErrClosed
-	}
-	u := Usage{LiveBytes: s.used, ReserveBytes: s.cfg.MinFreeDiskGiB * config.GiB, PendingSegments: len(s.dirty)}
-	s.mu.RUnlock()
-	for _, dir := range []string{"blocks", "undo"} {
-		entries, err := os.ReadDir(filepath.Join(s.root, dir))
-		if err != nil {
-			return u, err
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || filepath.Ext(entry.Name()) != ".dat" {
-				continue
-			}
-			info, err := entry.Info()
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return u, err
-			}
-			u.SegmentBytes += uint64(info.Size())
-		}
-	}
-	free, err := s.available(s.root)
-	u.FreeBytes = free
-	return u, err
 }
 
 // HasPending reports whether a stored intent or a local candidate outranks the

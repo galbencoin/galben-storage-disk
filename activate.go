@@ -258,7 +258,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	return nil
 }
 
-// Restore returns the state of the active tip. The first call after Open
+// Restore returns the state of the active tip. The first call after opening
 // returns the view that the recovery already loaded.
 func (s *Store) Restore() (*state.View, error) {
 	s.mu.Lock()

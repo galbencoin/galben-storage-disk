@@ -78,7 +78,7 @@ func (s *Store) readBody(id Hash, ref blockfile.Ref) ([]byte, error) {
 	return raw, s.damagedBody(id, err)
 }
 
-// Damaged returns the blocks whose body failed a read since Open.
+// Damaged returns the blocks whose body failed a read since the store opened.
 func (s *Store) Damaged() []Hash {
 	s.damaged.mu.Lock()
 	defer s.damaged.mu.Unlock()
