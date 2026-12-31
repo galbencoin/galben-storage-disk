@@ -84,6 +84,8 @@ type pruneCursor struct {
 	revision uint64
 	added    map[Hash]bool
 	err      error
+	start    time.Time
+	before   PruneStats
 }
 
 // pruneBudget suspends a pass after a limited number of steps.
@@ -166,7 +168,7 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 		if unchanged && !s.volume.low && s.stats.Blocked != "" && len(s.dirty) == s.held {
 			return false, nil
 		}
-		c := &pruneCursor{limit: limit, revision: s.PruneRevision()}
+		c := &pruneCursor{limit: limit, revision: s.PruneRevision(), start: time.Now(), before: s.stats}
 		// Run the pass as a coroutine. Each call to next continues it until
 		// its next pause.
 		c.next, c.stop = iter.Pull(func(yield func(struct{}) bool) {
@@ -180,6 +182,7 @@ func (s *Store) pruneStep(limit uint64, reserved bool) (bool, error) {
 		return true, s.measureSpace()
 	}
 	s.cursor = nil
+	defer s.reportPass(c)
 	if errors.Is(c.err, ErrUncertain) {
 		return false, c.err
 	}
@@ -334,8 +337,10 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 	s.shrinking = pressure
 	target := limit / 100 * config.PruneTargetPercent
 	records := s.alternatives
+	pruning, excess := s.progress("[storage-disk] Pruning blocks", "bytes"), uint64(0)
 	if pressure {
 		records = s.live
+		excess = s.used - min(s.used, target)
 	}
 	expiredByID := make(map[Hash]bool)
 	for id, r := range records {
@@ -438,6 +443,9 @@ func (s *Store) prunePass(limit uint64, b *pruneBudget) error {
 		delete(rows, v.id)
 		s.stats.BlocksRemoved++
 		s.stats.LastProgress = time.Now()
+		if excess != 0 {
+			pruning.step(excess-min(excess, s.used-min(s.used, target)), excess)
+		}
 		if !b.pause() {
 			return ErrClosed
 		}
@@ -514,6 +522,7 @@ func (s *Store) dropRows(id Hash, rows [][]byte) error {
 	for _, ref := range old.undo {
 		s.dirty[segment{true, ref.File}] = true
 	}
+	s.log().Debug("[storage-disk] Block pruned", "height", old.height, "block_id", hashValue(id), "bytes", old.size, "used_bytes", s.used)
 	return nil
 }
 
@@ -658,6 +667,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 	if remaining != best.total {
 		return nil
 	}
+	reclaiming := s.progress("[storage-disk] Reclaiming a segment", "bytes")
 	rows := make(map[Hash][][]byte)
 	for len(queue) != 0 {
 		if !b.visit() {
@@ -692,6 +702,7 @@ func (s *Store) reclaim(limit uint64, b *pruneBudget) error {
 		}
 		delete(rows, v.id)
 		remaining -= size
+		reclaiming.step(best.total-remaining, best.total)
 		s.stats.BlocksRemoved++
 		s.stats.LastProgress = time.Now()
 		if !b.pause() {
@@ -801,7 +812,9 @@ func (s *Store) compact(b *pruneBudget) error {
 		}
 	}
 	// Move the records of the mixed segments, starting with the smallest job.
+	compacting, jobs := s.progress("[storage-disk] Compacting segments", "segments"), uint64(len(mixed))
 	for len(mixed) != 0 {
+		compacting.step(jobs-uint64(len(mixed)), jobs)
 		if !b.visit() {
 			return ErrClosed
 		}

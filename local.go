@@ -144,6 +144,7 @@ func (s *Store) SaveLocal(id Hash, order uint64, raw []byte) (uint64, error) {
 		return 0, err
 	}
 	s.trackLocal(c)
+	s.log().Debug("[storage-disk] Local candidate saved", "block_id", hashValue(id), "bytes", c.size, "candidates", len(s.locals))
 	return order, nil
 }
 
@@ -210,6 +211,7 @@ func (s *Store) dropLocal(id Hash) error {
 		return err
 	}
 	s.forgetLocal(id)
+	s.log().Debug("[storage-disk] Local candidate removed", "block_id", hashValue(id), "candidates", len(s.locals))
 	return nil
 }
 

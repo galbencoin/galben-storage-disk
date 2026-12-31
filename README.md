@@ -113,6 +113,7 @@ The two commits are independent. A stored block with an intent survives a crash,
 | `galben-storage-blockfile` | Outbound | Segments in `blocks/` and `undo/` |
 | `state.Restore` functions | Implemented | `restore` in `activate.go` reads headers and state entries for it |
 | Pebble logger | Implemented | `pebbleLogger` in `logging.go` forwards the severity to `log/slog` without the original text |
+| `*slog.Logger` in `OpenWithLogger` | Outbound, optional | `[storage-disk]` messages about activations and pruning, and the progress of long operations every 10 seconds |
 
 | Consumer | Uses |
 | --- | --- |

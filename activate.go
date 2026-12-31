@@ -2,6 +2,7 @@ package disk
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -49,9 +50,9 @@ func (s *Store) quarantine(err error) error {
 	s.quarantined, s.db = s.db, nil
 	s.activationErr.Store(&failure)
 	if s.logger != nil {
-		s.logger.Error("Storage quarantined after uncertain persistence")
+		s.logger.Error("[storage-disk] Storage quarantined after uncertain persistence")
 	} else {
-		log.Printf("storage %s: %v", s.root, failure)
+		log.Printf("[storage-disk] storage %s: %v", s.root, failure)
 	}
 	return failure
 }
@@ -169,7 +170,10 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 			batch = s.db.NewBatch()
 			return nil
 		}
+		writing, entries := s.progress("[storage-disk] Writing a new state generation", "entries"), uint64(0)
 		if err = v.Walk(func(r state.Record) error {
+			entries++
+			writing.step(entries, 0)
 			if e := storeRecord(batch, g, r); e != nil {
 				return e
 			}
@@ -177,7 +181,9 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 		}); err != nil {
 			return err
 		}
+		writing = s.progress("[storage-disk] Writing the active heights", "heights")
 		for h := uint64(0); ; h++ {
+			writing.step(h, v.Height()+1)
 			header, ok := v.Header(h)
 			if !ok {
 				return state.ErrContext
@@ -218,7 +224,8 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	size := uint64(batch.Len())
 	start := time.Now()
 	err = s.commitDurable("activate tip", batch, size, commit)
-	s.persistence.Activation += time.Since(start)
+	elapsed := time.Since(start)
+	s.persistence.Activation += elapsed
 	s.persistence.Activations++
 	if err != nil {
 		return err
@@ -226,9 +233,12 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	// The switch is durable. Update the state in memory.
 	start = time.Now()
 	s.recovered = nil
+	mode := "extension"
 	if alternatives != nil {
+		mode = "generation"
 		s.alternatives = alternatives
 	} else if delta != nil {
+		mode = "fork"
 		for _, id := range delta.detached {
 			s.alternatives[id] = s.live[id]
 		}
@@ -255,6 +265,7 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 	}
 	s.persistence.ActivePublish += time.Since(start)
 	s.persistence.PublishedTips++
+	s.log().Debug("[storage-disk] Tip activated", "height", v.Height(), "block_id", hashValue(s.tip), "mode", mode, "batch_bytes", size, "commit_time", elapsed)
 	return nil
 }
 
@@ -283,7 +294,10 @@ func (s *Store) Restore() (*state.View, error) {
 	}
 	// The amounts of the state are 16-byte values.
 	v, err := s.restore(meta[1:], func(visit func(state.Record) error) error {
+		loading, entries := s.progress("[storage-disk] Loading state entries", "entries"), uint64(0)
 		return s.scan([]byte{'D' + s.generation}, func(k, data []byte) error {
+			entries++
+			loading.step(entries, 0)
 			if len(data) != 16 {
 				return blockfile.ErrCorrupt
 			}
@@ -305,7 +319,10 @@ func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) 
 		return nil, err
 	}
 	var previous Hash
+	// The metadata starts with the height of the tip.
+	restoring, heights := s.progress("[storage-disk] Restoring the chain state", "heights"), binary.BigEndian.Uint64(meta)+1
 	v, err := state.Restore(s.net, meta, func(h uint64) (block.Header, error) {
+		restoring.step(h, heights)
 		var valid bool
 		if h == 0 {
 			valid = it.First()

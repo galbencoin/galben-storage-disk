@@ -167,6 +167,7 @@ type Store struct {
 	unindexed                 map[Hash]bool
 	held                      int
 	stale                     bool
+	blockedReason             string
 }
 
 // key and at build database keys from a one-byte prefix and a block hash or a
@@ -334,15 +335,20 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Lo
 	if logger != nil {
 		logger = logger.With("component", "storage")
 		options.Logger = pebbleLogger{logger}
+		logger.Info("[storage-disk] Opening storage", "prune_gib", c.PruneGiB, "min_free_disk_gib", c.MinFreeDiskGiB, "db_cache_mib", c.DBCacheMiB, "tx_index", c.TxIndex, "address_index", c.AddressIndex)
 	}
+	start := time.Now()
 	db, err := pebble.Open(filepath.Join(root, "database"), options)
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{logger: logger, available: blockfile.Available, intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
+	s.log().Debug("[storage-disk] Database opened", "duration", time.Since(start).Round(time.Millisecond))
 	if err = s.recover(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
+	s.log().Info("[storage-disk] Storage opened", "blocks", len(s.live), "alternatives", len(s.alternatives), "used_bytes", s.used, "earliest", s.earliest,
+		"pending_activations", len(s.intents), "local_candidates", len(s.locals), "duration", time.Since(start).Round(time.Millisecond))
 	return s, nil
 }
 
@@ -374,15 +380,18 @@ func (s *Store) recover() error {
 		if err = s.setDurable("write network fingerprint", []byte("network"), fingerprint.Bytes(), 0); err != nil {
 			return err
 		}
+		s.log().Info("[storage-disk] New database created")
 	} else if err != nil {
 		return err
 	} else if bytes.Equal(stored, append([]byte("GLB5:1"), fingerprint.Bytes()[6:]...)) {
 		legacy = true
+		s.log().Info("[storage-disk] Upgrading the database format")
 	} else if !bytes.Equal(stored, fingerprint.Bytes()) {
 		return ErrNetwork
 	}
 	// Load the marker that selects the active generation.
 	p, err := s.get([]byte("current"))
+	var heights uint64
 	if err == nil {
 		if len(p) != 1+state.MetadataSize || p[0] > 1 {
 			return blockfile.ErrCorrupt
@@ -390,15 +399,17 @@ func (s *Store) recover() error {
 		s.generation = p[0]
 		s.tip = Hash(p[9:73])
 		s.initialized = true
+		// The metadata starts with the height of the tip.
+		heights = binary.BigEndian.Uint64(p[1:]) + 1
 	} else if !errors.Is(err, ErrMissing) {
 		return err
 	}
 	available := func(path string) (uint64, error) { return s.available(path) }
-	s.files, err = blockfile.OpenWithSpace(s.root, false, s.reserve(), available)
+	s.files, err = blockfile.OpenWithLogger(s.root, false, s.reserve(), available, s.logger)
 	if err != nil {
 		return err
 	}
-	s.undo, err = blockfile.OpenWithSpace(s.root, true, s.reserve(), available)
+	s.undo, err = blockfile.OpenWithLogger(s.root, true, s.reserve(), available, s.logger)
 	if err != nil {
 		return err
 	}
@@ -441,7 +452,11 @@ func (s *Store) recover() error {
 	endsCheck, revCheck := map[uint64]uint64{}, map[uint64]uint64{}
 	ends, rev := map[uint64]blockfile.Ref{}, map[uint64]blockfile.Ref{}
 	candidates := make(map[Hash]struct{})
+	reading, records := s.progress("[storage-disk] Reading block records", "records"), uint64(0)
 	err = s.scan([]byte{'B'}, func(k, v []byte) error {
+		records++
+		// Alternative blocks can exceed the number of active heights.
+		reading.step(records, max(heights, records+1))
 		r, e := decode(v)
 		if e != nil {
 			return e
@@ -483,9 +498,11 @@ func (s *Store) recover() error {
 	if err != nil {
 		return err
 	}
+	s.log().Debug("[storage-disk] Block records read", "records", records, "used_bytes", s.used, "duration", time.Since(reading.start).Round(time.Millisecond))
 	// Stream the active height index once instead of a lookup per body.
 	if s.initialized {
 		var height uint64
+		checking := s.progress("[storage-disk] Checking active heights", "heights")
 		if err = s.scan([]byte{'H' + s.generation}, func(k, data []byte) error {
 			if len(k) != 9 || len(data) != len(Hash{}) {
 				return blockfile.ErrCorrupt
@@ -494,6 +511,7 @@ func (s *Store) recover() error {
 				return fmt.Errorf("active height gap at %d: %w", height, blockfile.ErrCorrupt)
 			}
 			height++
+			checking.step(height, heights)
 			id := Hash(data)
 			if r, ok := s.live[id]; ok && r.height != binary.BigEndian.Uint64(k[1:]) {
 				return blockfile.ErrCorrupt
@@ -519,6 +537,7 @@ func (s *Store) recover() error {
 			return fmt.Errorf("audit generation %d: %w", s.generation, errors.Join(blockfile.ErrCorrupt, e))
 		}
 		s.recovered = v
+		s.log().Debug("[storage-disk] Active state verified", "height", v.Height(), "block_id", hashValue(s.tip), "duration", time.Since(checking.start).Round(time.Millisecond))
 	}
 	// What is left has a body but is not in the active height map.
 	for id := range candidates {
@@ -608,6 +627,7 @@ func (s *Store) Close() error {
 	}
 	s.historyRefs = nil
 	s.db, s.quarantined, s.recovered = nil, nil, nil
+	s.log().Debug("[storage-disk] Closing storage", "records_written", s.persistence.Records, "record_time", s.persistence.Record, "activations", s.persistence.Activations, "activation_time", s.persistence.Activation)
 	return errors.Join(s.PersistenceError(), db.Close())
 }
 
@@ -637,6 +657,9 @@ func (s *Store) fits(n uint64) bool {
 func (s *Store) requestSpace(n uint64) {
 	v := &s.volume
 	if !v.low || n > v.needed {
+		if !v.low {
+			s.log().Warn("[storage-disk] Free disk space below the reserve", "free_bytes", v.free, "reserve_bytes", s.reserve(), "needed_bytes", max(n, v.needed))
+		}
 		v.low = true
 		v.needed = max(n, v.needed)
 		v.blockedErr = nil
@@ -659,6 +682,7 @@ func (s *Store) measureSpace() error {
 	if !s.fits(v.needed) {
 		s.requestSpace(v.needed)
 	} else if v.low && (s.cfg.PruneGiB == 0 || free-s.reserve()-v.needed >= spaceMargin) {
+		s.log().Info("[storage-disk] Free disk space recovered", "free_bytes", free, "reserve_bytes", s.reserve())
 		v.low, v.needed, v.blockedErr = false, 0, nil
 		s.revision.Add(1)
 	}
@@ -997,7 +1021,8 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	commitAttempted = true
 	start := time.Now()
 	err = s.commitDurable("publish record", batch, required, commit)
-	s.persistence.Record += time.Since(start)
+	elapsed := time.Since(start)
+	s.persistence.Record += elapsed
 	s.persistence.Records++
 	if err != nil {
 		return err
@@ -1027,6 +1052,7 @@ func (s *Store) stageWith(b *block.Block, raw []byte, parent, next *state.View, 
 	}
 	s.persistence.RecordPublish += time.Since(start)
 	s.persistence.PublishedRecords++
+	s.log().Debug("[storage-disk] Block stored", "height", r.Header.Height, "block_id", hashValue(b.Hash), "bytes", r.Size(), "pending_activation", intent, "used_bytes", s.used, "commit_time", elapsed)
 	return nil
 }
 

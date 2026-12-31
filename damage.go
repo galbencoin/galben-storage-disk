@@ -68,6 +68,7 @@ func (d *damagedBodies) has(id Hash) bool {
 func (s *Store) damagedBody(id Hash, err error) error {
 	if errors.Is(err, blockfile.ErrCorrupt) && s.damaged.add(id) {
 		s.revision.Add(1)
+		s.log().Warn("[storage-disk] Damaged block body detected", "block_id", hashValue(id))
 	}
 	return damageError("body", id, err)
 }
@@ -177,6 +178,7 @@ func (s *Store) Repair(f *Frame) (result error) {
 	delete(s.unindexed, id)
 	s.damaged.remove(id)
 	s.replaceRecord(id, r)
+	s.log().Info("[storage-disk] Damaged block body repaired", "height", r.Header.Height, "block_id", hashValue(id))
 	return nil
 }
 
@@ -215,6 +217,7 @@ func (s *Store) discardUndo(id Hash) error {
 		return err
 	}
 	s.replaceRecord(id, r)
+	s.log().Warn("[storage-disk] Damaged undo data discarded", "height", r.Header.Height, "block_id", hashValue(id))
 	return nil
 }
 

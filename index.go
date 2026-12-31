@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -196,11 +197,17 @@ func (s *Store) ensureIndexes() error {
 	}
 	if flags != 0 {
 		skipped := make(map[Hash]bool)
+		rebuilding, done, total := s.progress("[storage-disk] Rebuilding indexes", "blocks"), uint64(0), uint64(len(s.live))
+		if total != 0 {
+			s.log().Info("[storage-disk] Index rebuild started", "blocks", total, "tx_index", s.cfg.TxIndex, "address_index", s.cfg.AddressIndex)
+		}
 		e = s.scan([]byte{'B'}, func(k, v []byte) error {
 			r, err := decode(v)
 			if err != nil || r.Body.Length == 0 {
 				return err
 			}
+			rebuilding.step(done, total)
+			done++
 			data, err := s.readBody(Hash(k[1:]), r.Body)
 			if errors.Is(err, ErrDamaged) {
 				skipped[Hash(k[1:])] = true
@@ -230,7 +237,11 @@ func (s *Store) ensureIndexes() error {
 			// Without the marker the next start repeats the rebuild, unless every
 			// skipped body is repaired or pruned before.
 			s.unindexed = skipped
+			s.log().Warn("[storage-disk] Index rebuild incomplete; damaged bodies skipped", "blocks", done, "skipped", len(skipped))
 			return nil
+		}
+		if total != 0 {
+			s.log().Info("[storage-disk] Index rebuild completed", "blocks", done, "duration", time.Since(rebuilding.start).Round(time.Millisecond))
 		}
 		if e = s.checkSpace(uint64(len("indexes") + 1)); e != nil {
 			return fmt.Errorf("publish indexes: %w", e)
