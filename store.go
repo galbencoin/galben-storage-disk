@@ -14,7 +14,6 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -723,7 +722,7 @@ func (s *Store) checkSpace(n uint64) error {
 func (s *Store) writeError(err error, needed uint64) error {
 	if errors.Is(err, blockfile.ErrSpace) {
 		s.requestSpace(needed)
-	} else if errors.Is(err, syscall.ENOSPC) {
+	} else if noSpace(err) {
 		s.requestSpace(needed)
 		return errors.Join(blockfile.ErrSpace, err)
 	}
