@@ -159,6 +159,31 @@ func (s *Store) indexFlags() byte {
 	return flags
 }
 
+// indexCheckpoint is the key of the last block indexed by an unfinished rebuild,
+// after the enabled indexes. It lies inside the range of the transaction rows,
+// so that any version that starts a rebuild from scratch also deletes it.
+var indexCheckpoint = []byte{'T'}
+
+// A rebuild writes a checkpoint with each batch. These limits bound the memory
+// of the batch and the work that a crash can lose.
+const (
+	indexBatchBytes    = 16 << 20
+	indexBatchInterval = 5 * time.Second
+)
+
+// readCheckpoint returns the last block of an unfinished rebuild of the same
+// indexes.
+func (s *Store) readCheckpoint(flags byte) (id Hash, found bool, err error) {
+	data, err := s.get(indexCheckpoint)
+	if errors.Is(err, ErrMissing) {
+		return id, false, nil
+	}
+	if err != nil || len(data) != 1+len(id) || data[0] != flags {
+		return id, false, err
+	}
+	return Hash(data[1:]), true, nil
+}
+
 // Rebuilding after configuration changes is restartable. Publish the options
 // marker last so an interrupted rebuild is never mistaken for a complete one.
 // Disabling every index only frees space, so it does not depend on the reserve.
@@ -171,7 +196,41 @@ func (s *Store) ensureIndexes() error {
 	if e != nil && !errors.Is(e, ErrMissing) {
 		return e
 	}
-	// Remove the marker and the old rows in one batch, then rebuild.
+	var last Hash
+	resumed := false
+	// With a marker, the rows belong to other options.
+	if e != nil && flags != 0 {
+		if last, resumed, e = s.readCheckpoint(flags); e != nil {
+			return e
+		}
+	}
+	if !resumed {
+		if e = s.resetIndexes(flags); e != nil {
+			return e
+		}
+	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if flags != 0 {
+		complete, e := s.rebuildIndexes(flags, last, resumed)
+		if e != nil || !complete {
+			return e
+		}
+		if e = batch.Delete(indexCheckpoint, nil); e != nil {
+			return e
+		}
+		if e = s.checkSpace(uint64(len("indexes") + 1)); e != nil {
+			return fmt.Errorf("publish indexes: %w", e)
+		}
+	}
+	if e = batch.Set([]byte("indexes"), []byte{flags}, nil); e != nil {
+		return e
+	}
+	return s.commitDurable("publish indexes", batch, 0, nil)
+}
+
+// resetIndexes removes the marker and the old rows in one batch.
+func (s *Store) resetIndexes(flags byte) (e error) {
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if s.cfg.AddressIndex {
@@ -192,62 +251,101 @@ func (s *Store) ensureIndexes() error {
 			return fmt.Errorf("reset indexes: %w", e)
 		}
 	}
-	if e = s.commitDurable("reset indexes", batch, 0, nil); e != nil {
-		return e
+	return s.commitDurable("reset indexes", batch, 0, nil)
+}
+
+// rebuildIndexes writes the rows of every stored body, in the order of the
+// block hashes. With resumed, it starts after last. It returns false if it had
+// to skip a damaged body.
+func (s *Store) rebuildIndexes(flags byte, last Hash, resumed bool) (complete bool, e error) {
+	skipped := make(map[Hash]bool)
+	rebuilding, done, total := s.stageProgress(StageIndexing, "[storage-disk] Rebuilding indexes", "blocks"), uint64(0), uint64(len(s.live))
+	start := []byte{'B'}
+	if resumed {
+		// The first key after the last block.
+		start = append(key('B', last), 0)
+		for id := range s.live {
+			if bytes.Compare(id[:], last[:]) <= 0 {
+				done++
+			}
+		}
 	}
-	if flags != 0 {
-		skipped := make(map[Hash]bool)
-		rebuilding, done, total := s.progress("[storage-disk] Rebuilding indexes", "blocks"), uint64(0), uint64(len(s.live))
-		if total != 0 {
-			s.log().Info("[storage-disk] Index rebuild started", "blocks", total, "tx_index", s.cfg.TxIndex, "address_index", s.cfg.AddressIndex)
-		}
-		e = s.scan([]byte{'B'}, func(k, v []byte) error {
-			r, err := decode(v)
-			if err != nil || r.Body.Length == 0 {
-				return err
-			}
-			rebuilding.step(done, total)
-			done++
-			data, err := s.readBody(Hash(k[1:]), r.Body)
-			if errors.Is(err, ErrDamaged) {
-				skipped[Hash(k[1:])] = true
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			var b block.Block
-			if err = b.UnmarshalWithRules(data, block.RulesFor(s.net)); err != nil {
-				return err
-			}
-			current := s.db.NewBatch()
-			defer current.Close()
-			if err = s.writeIndexes(current, &b, false); err != nil {
-				return err
-			}
-			if err = s.checkSpace(uint64(current.Len())); err != nil {
-				return fmt.Errorf("rebuild indexes: %w", err)
-			}
-			return s.commitDurable("rebuild indexes", current, 0, nil)
-		})
-		if e != nil {
-			return e
-		}
-		if len(skipped) != 0 {
-			// Without the marker the next start repeats the rebuild, unless every
-			// skipped body is repaired or pruned before.
-			s.unindexed = skipped
-			s.log().Warn("[storage-disk] Index rebuild incomplete; damaged bodies skipped", "blocks", done, "skipped", len(skipped))
+	if total != 0 {
+		s.log().Info("[storage-disk] Index rebuild started", "blocks", total, "already_indexed", done, "tx_index", s.cfg.TxIndex, "address_index", s.cfg.AddressIndex)
+	}
+	batch, saved := s.db.NewBatch(), time.Now()
+	defer func() { batch.Close() }()
+	flush := func() error {
+		if batch.Empty() {
 			return nil
 		}
-		if total != 0 {
-			s.log().Info("[storage-disk] Index rebuild completed", "blocks", done, "duration", time.Since(rebuilding.start).Round(time.Millisecond))
+		// The next start must read the skipped bodies again, so the checkpoint
+		// stays before the first one.
+		if len(skipped) == 0 {
+			if err := batch.Set(indexCheckpoint, append([]byte{flags}, last[:]...), nil); err != nil {
+				return err
+			}
 		}
-		if e = s.checkSpace(uint64(len("indexes") + 1)); e != nil {
-			return fmt.Errorf("publish indexes: %w", e)
+		if err := s.checkSpace(uint64(batch.Len())); err != nil {
+			return fmt.Errorf("rebuild indexes: %w", err)
 		}
+		if err := s.commitDurable("rebuild indexes", batch, 0, nil); err != nil {
+			return err
+		}
+		batch.Close()
+		batch, saved = s.db.NewBatch(), time.Now()
+		return nil
 	}
-	return s.setDurable("publish indexes", []byte("indexes"), []byte{flags}, 0)
+	e = s.scanFrom(start, []byte{'B'}, func(k, v []byte) error {
+		r, err := decode(v)
+		if err != nil || r.Body.Length == 0 {
+			return err
+		}
+		rebuilding.step(done, total)
+		done++
+		id := Hash(k[1:])
+		data, err := s.readBody(id, r.Body)
+		if errors.Is(err, ErrDamaged) {
+			// The rows collected so far do not depend on this body.
+			if err = flush(); err == nil {
+				skipped[id] = true
+			}
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		var b block.Block
+		if err = b.UnmarshalWithRules(data, block.RulesFor(s.net)); err != nil {
+			return err
+		}
+		if err = s.writeIndexes(batch, &b, false); err != nil {
+			return err
+		}
+		last = id
+		if batch.Len() < indexBatchBytes && time.Since(saved) < indexBatchInterval {
+			return nil
+		}
+		return flush()
+	})
+	// A cancelled rebuild also keeps what it has done.
+	if e == nil || s.Interrupted() != nil {
+		e = errors.Join(e, flush())
+	}
+	if e != nil {
+		return false, e
+	}
+	if len(skipped) != 0 {
+		// Without the marker the next start repeats the rebuild, unless every
+		// skipped body is repaired or pruned before.
+		s.unindexed = skipped
+		s.log().Warn("[storage-disk] Index rebuild incomplete; damaged bodies skipped", "blocks", done, "skipped", len(skipped))
+		return false, nil
+	}
+	if total != 0 {
+		s.log().Info("[storage-disk] Index rebuild completed", "blocks", done, "duration", time.Since(rebuilding.start).Round(time.Millisecond))
+	}
+	return true, nil
 }
 
 // finishIndexes adds the marker to the batch that settles the last body
@@ -255,6 +353,9 @@ func (s *Store) ensureIndexes() error {
 func (s *Store) finishIndexes(batch *pebble.Batch, id Hash) error {
 	if !s.unindexed[id] || len(s.unindexed) != 1 {
 		return nil
+	}
+	if err := batch.Delete(indexCheckpoint, nil); err != nil {
+		return err
 	}
 	return batch.Set([]byte("indexes"), []byte{s.indexFlags()}, nil)
 }
@@ -331,7 +432,13 @@ type MovementCursor struct {
 // MovementsPage returns the retained active entries of an address, oldest
 // first. Start with a nil cursor and stop when the returned cursor is nil.
 // Pruned bodies are absent.
-func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int) (out []Location, next *MovementCursor, err error) {
+func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int) ([]Location, *MovementCursor, error) {
+	return s.MovementsPageFrom(a, 0, after, limit)
+}
+
+// MovementsPageFrom is MovementsPage without the entries below a height. The
+// height only applies to the first page, which has a nil cursor.
+func (s *Store) MovementsPageFrom(a state.Address, height uint64, after *MovementCursor, limit int) (out []Location, next *MovementCursor, err error) {
 	if limit < 1 || limit > MaxMovementsPerPage {
 		return nil, nil, ErrMovementLimit
 	}
@@ -368,7 +475,7 @@ func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int)
 	var valid bool
 	// Resume just after the last entry returned, which must still exist.
 	if after == nil {
-		valid = it.First()
+		valid = it.SeekGE(binary.BigEndian.AppendUint64(bytes.Clone(prefix), height))
 	} else {
 		key := movementKey(a, after.Height, after.Offset, after.ID, after.Block)
 		if !it.SeekGE(key) || !bytes.Equal(it.Key(), key) {
@@ -387,7 +494,7 @@ func (s *Store) MovementsPage(a state.Address, after *MovementCursor, limit int)
 		valid = it.Next()
 	}
 	// Consecutive rows often share the height, so remember the active hash.
-	var height uint64
+	height = 0
 	var active Hash
 	var known bool
 	for ; valid; valid = it.Next() {

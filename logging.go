@@ -55,18 +55,30 @@ type progress struct {
 	log           *slog.Logger
 	message, unit string
 	start, last   time.Time
+	opening       *opening
+	stage         string
 }
 
 // progress starts to measure an operation. The message includes the prefix of
 // this module.
 func (s *Store) progress(message, unit string) *progress {
 	now := time.Now()
-	return &progress{s.log(), message, unit, now, now}
+	return &progress{log: s.log(), message: message, unit: unit, start: now, last: now}
+}
+
+// stageProgress is progress for an operation that is a stage of the opening.
+// Outside an opening it only writes messages.
+func (s *Store) stageProgress(stage, message, unit string) *progress {
+	p := s.progress(message, unit)
+	p.opening, p.stage = s.opening, stage
+	p.opening.report(stage, 0, 0)
+	return p
 }
 
 // step reports the units already processed if the interval has passed. A zero
 // total means that the end is unknown.
 func (p *progress) step(done, total uint64) {
+	p.opening.report(p.stage, done, total)
 	now := time.Now()
 	if now.Sub(p.last) < progressInterval {
 		return

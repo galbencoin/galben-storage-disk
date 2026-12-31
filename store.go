@@ -4,6 +4,7 @@ package disk
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -125,8 +126,9 @@ func (s *Store) PersistenceStats() PersistenceStats {
 // node. The generation selects the prefix of the active state and height map.
 // The cursor holds a suspended pruning pass, and revision changes whenever a
 // new pass could make progress. After an uncertain commit, db moves to
-// quarantined.
+// quarantined. The opening is nil once the store is in use.
 type Store struct {
+	opening                   *opening
 	logger                    *slog.Logger
 	persistence               PersistenceStats
 	available                 func(string) (uint64, error)
@@ -191,7 +193,13 @@ func (s *Store) get(k []byte) ([]byte, error) {
 
 // scan visits the keys with the given prefix in ascending order. The slices
 // are only valid during the call to fn.
-func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) (result error) {
+func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) error {
+	return s.scanFrom(prefix, prefix, fn)
+}
+
+// scanFrom is scan without the keys below start. It ends early if the opening
+// is cancelled.
+func (s *Store) scanFrom(start, prefix []byte, fn func(k, v []byte) error) (result error) {
 	if s.db == nil {
 		return ErrClosed
 	}
@@ -201,12 +209,15 @@ func (s *Store) scan(prefix []byte, fn func(k, v []byte) error) (result error) {
 		end = end[:len(end)-1]
 	}
 	end[len(end)-1]++
-	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: end})
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: start, UpperBound: end})
 	if err != nil {
 		return err
 	}
 	defer func() { result = errors.Join(result, it.Close()) }()
 	for valid := it.First(); valid; valid = it.Next() {
+		if err = s.Interrupted(); err != nil {
+			return err
+		}
 		if err = fn(it.Key(), it.Value()); err != nil {
 			return err
 		}
@@ -315,6 +326,23 @@ func (s *Store) readUndo(refs []blockfile.Ref) ([]byte, error) {
 // OpenWithLogger opens or creates the store of a network and recovers its last
 // complete state. The optional logger receives the diagnostics of the store.
 func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Logger) (*Store, error) {
+	s, err := OpenWithProgress(context.Background(), c, net, logger, nil)
+	if err != nil {
+		return nil, err
+	}
+	s.Opened()
+	return s, nil
+}
+
+// OpenWithProgress is OpenWithLogger with cancellation and an optional report
+// of the advance. A cancelled opening leaves data that the next one can use.
+//
+// Both also apply to the recovery that the caller makes with the open store.
+// The caller must then call Opened, before sharing the store.
+func OpenWithProgress(ctx context.Context, c config.Config, net protocol.NetworkConfig, logger *slog.Logger, progress Progress) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
@@ -337,11 +365,13 @@ func OpenWithLogger(c config.Config, net protocol.NetworkConfig, logger *slog.Lo
 		logger.Info("[storage-disk] Opening storage", "prune_gib", c.PruneGiB, "min_free_disk_gib", c.MinFreeDiskGiB, "db_cache_mib", c.DBCacheMiB, "tx_index", c.TxIndex, "address_index", c.AddressIndex)
 	}
 	start := time.Now()
+	current := &opening{ctx: ctx, progress: progress}
+	current.report(StageOpening, 0, 0)
 	db, err := pebble.Open(filepath.Join(root, "database"), options)
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{logger: logger, available: blockfile.Available, intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
+	s := &Store{opening: current, logger: logger, available: blockfile.Available, intents: make(map[Hash]uint64), alternatives: make(map[Hash]liveRecord), live: make(map[Hash]liveRecord), dirty: make(map[segment]bool), root: root, cfg: c, net: net, db: db}
 	s.log().Debug("[storage-disk] Database opened", "duration", time.Since(start).Round(time.Millisecond))
 	if err = s.recover(); err != nil {
 		return nil, errors.Join(err, db.Close())
@@ -451,7 +481,7 @@ func (s *Store) recover() error {
 	endsCheck, revCheck := map[uint64]uint64{}, map[uint64]uint64{}
 	ends, rev := map[uint64]blockfile.Ref{}, map[uint64]blockfile.Ref{}
 	candidates := make(map[Hash]struct{})
-	reading, records := s.progress("[storage-disk] Reading block records", "records"), uint64(0)
+	reading, records := s.stageProgress(StageOpening, "[storage-disk] Reading block records", "records"), uint64(0)
 	err = s.scan([]byte{'B'}, func(k, v []byte) error {
 		records++
 		// Alternative blocks can exceed the number of active heights.
@@ -501,7 +531,7 @@ func (s *Store) recover() error {
 	// Stream the active height index once instead of a lookup per body.
 	if s.initialized {
 		var height uint64
-		checking := s.progress("[storage-disk] Checking active heights", "heights")
+		checking := s.stageProgress(StageOpening, "[storage-disk] Checking active heights", "heights")
 		if err = s.scan([]byte{'H' + s.generation}, func(k, data []byte) error {
 			if len(k) != 9 || len(data) != len(Hash{}) {
 				return blockfile.ErrCorrupt

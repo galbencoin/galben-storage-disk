@@ -379,8 +379,8 @@ func TestIndexRebuildReserve(t *testing.T) {
 		marker := must(s.get([]byte("indexes")))
 		s.cfg.TxIndex, s.cfg.AddressIndex = options[0], options[1]
 		s.cfg.MinFreeDiskGiB = 1
-		// One reset, one batch per block and one marker need space in turn.
-		for allowed := range 6 {
+		// One reset, one batch with every block and one marker need space in turn.
+		for allowed := range 3 {
 			probes, commits := 0, 0
 			s.available = func(string) (uint64, error) {
 				probes++

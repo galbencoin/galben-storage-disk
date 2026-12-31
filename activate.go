@@ -170,8 +170,16 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 			batch = s.db.NewBatch()
 			return nil
 		}
-		writing, entries := s.progress("[storage-disk] Writing a new state generation", "entries"), uint64(0)
+		// The first activation only stores the genesis state.
+		stage := StageRecovering
+		if !s.initialized {
+			stage = StageOpening
+		}
+		writing, entries := s.stageProgress(stage, "[storage-disk] Writing a new state generation", "entries"), uint64(0)
 		if err = v.Walk(func(r state.Record) error {
+			if e := s.Interrupted(); e != nil {
+				return e
+			}
 			entries++
 			writing.step(entries, 0)
 			if e := storeRecord(batch, g, r); e != nil {
@@ -181,8 +189,11 @@ func (s *Store) activate(previous Hash, v *state.View, commit func(*pebble.Batch
 		}); err != nil {
 			return err
 		}
-		writing = s.progress("[storage-disk] Writing the active heights", "heights")
+		writing = s.stageProgress(stage, "[storage-disk] Writing the active heights", "heights")
 		for h := uint64(0); ; h++ {
+			if err = s.Interrupted(); err != nil {
+				return err
+			}
 			writing.step(h, v.Height()+1)
 			header, ok := v.Header(h)
 			if !ok {
@@ -294,7 +305,7 @@ func (s *Store) Restore() (*state.View, error) {
 	}
 	// The amounts of the state are 16-byte values.
 	v, err := s.restore(meta[1:], func(visit func(state.Record) error) error {
-		loading, entries := s.progress("[storage-disk] Loading state entries", "entries"), uint64(0)
+		loading, entries := s.stageProgress(StageRestoring, "[storage-disk] Loading state entries", "entries"), uint64(0)
 		return s.scan([]byte{'D' + s.generation}, func(k, data []byte) error {
 			entries++
 			loading.step(entries, 0)
@@ -320,8 +331,11 @@ func (s *Store) restore(meta []byte, scan func(func(state.Record) error) error) 
 	}
 	var previous Hash
 	// The metadata starts with the height of the tip.
-	restoring, heights := s.progress("[storage-disk] Restoring the chain state", "heights"), binary.BigEndian.Uint64(meta)+1
+	restoring, heights := s.stageProgress(StageRestoring, "[storage-disk] Restoring the chain state", "heights"), binary.BigEndian.Uint64(meta)+1
 	v, err := state.Restore(s.net, meta, func(h uint64) (block.Header, error) {
+		if e := s.Interrupted(); e != nil {
+			return block.Header{}, e
+		}
 		restoring.step(h, heights)
 		var valid bool
 		if h == 0 {

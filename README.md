@@ -40,6 +40,7 @@ Integers are big-endian. The active state and height map exist in two generation
 | `L` + block hash | Local block waiting for activation, with its arrival order |
 | `T` + transaction ID + block hash | Transaction index |
 | `A` + address + height + offset + transaction ID + block hash | Address index |
+| `T` | Checkpoint of an unfinished index build: its options and the last processed block |
 | `indexes` | Options of the last complete index build |
 | `movementRevision` | Counter that expires address history cursors |
 
@@ -55,11 +56,19 @@ Pebble ends the process with exit code 1 if it cannot write or sync its log, for
 
 The transaction and address indexes are optional and disabled by default. Changing either option rebuilds the indexes on the next start, using the block bodies that are still available. Queries on a disabled index return `ErrIndex`.
 
+The rebuild writes many blocks in each batch, and syncs it together with a checkpoint every 16 MiB or 5 seconds. If it is interrupted, the next start with the same options continues from the checkpoint. Other options, or a reorganization that removes that block, start it again.
+
 The rebuild respects `MinFreeDiskGiB`. If there is not enough space, `OpenWithLogger` returns `ErrSpace`. Free some space, or disable both indexes, which needs no reserve. If the error arrives before the rebuild starts, restoring the previous options also works.
 
 `Transaction` verifies the identifier and the signature of the stored transaction, so it never returns altered data.
 
-`MovementsPage` returns up to 256 entries per page for one address, oldest first. If the tip or the index changes between pages, it returns `ErrCursorExpired`, and the query must start again.
+`MovementsPage` returns up to 256 entries per page for one address, oldest first. If the tip or the index changes between pages, it returns `ErrCursorExpired`, and the query must start again. `MovementsPageFrom` starts at a height, so that a wallet does not read its whole history after each block.
+
+## Opening
+
+`OpenWithProgress` accepts a context and an optional function that receives the stage, the units already processed and their total, which is zero while it is unknown. It is called at the start of each stage and at most twice per second. The stages are `opening_storage`, `restoring_state`, `rebuilding_indexes` and `recovering_blocks`.
+
+Cancelling the context interrupts any of them. The next start continues or repeats the work from the last durable state. `OpenWithLogger` is the same operation without a context and without progress.
 
 ## Pruning
 
