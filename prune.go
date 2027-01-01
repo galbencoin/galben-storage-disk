@@ -120,7 +120,7 @@ func (s *Store) PruneRevision() uint64 { return s.revision.Load() }
 // PruneStep scans a bounded batch or publishes one durable change. A reserved
 // turn queues behind existing readers instead of repeatedly losing TryLock.
 func (s *Store) PruneStep(reserved bool) (bool, error) {
-	return s.pruneStep(s.cfg.PruneGiB*config.GiB, reserved)
+	return s.pruneStep(s.cfg.PruneBytes(), reserved)
 }
 
 // pruneStep starts or resumes a pass for the given limit in bytes.
@@ -837,7 +837,7 @@ func (s *Store) compact(b *pruneBudget) error {
 				// A repair moved the record while this pass was suspended.
 				continue
 			}
-			if (s.reserve() != 0 || s.cfg.PruneGiB != 0) && !s.fits(job.size) {
+			if (s.reserve() != 0 || s.cfg.PruneBytes() != 0) && !s.fits(job.size) {
 				return s.spaceError("insufficient temporary space for segment compaction", job.size)
 			}
 			r, err := s.record(id)

@@ -362,7 +362,7 @@ func OpenWithProgress(ctx context.Context, c config.Config, net protocol.Network
 	if logger != nil {
 		logger = logger.With("component", "storage")
 		options.Logger = pebbleLogger{logger}
-		logger.Info("[storage-disk] Opening storage", "prune_gib", c.PruneGiB, "min_free_disk_gib", c.MinFreeDiskGiB, "db_cache_mib", c.DBCacheMiB, "tx_index", c.TxIndex, "address_index", c.AddressIndex)
+		logger.Info("[storage-disk] Opening storage", "prune_gib", c.PruneGiB, "prune_mib", c.PruneMiB, "min_free_disk_gib", c.MinFreeDiskGiB, "db_cache_mib", c.DBCacheMiB, "tx_index", c.TxIndex, "address_index", c.AddressIndex)
 	}
 	start := time.Now()
 	current := &opening{ctx: ctx, progress: progress}
@@ -699,7 +699,7 @@ func (s *Store) requestSpace(n uint64) {
 // measureSpace updates the free space and decides whether pruning must
 // continue.
 func (s *Store) measureSpace() error {
-	if s.cfg.PruneGiB == 0 && s.reserve() == 0 && !s.volume.low {
+	if s.cfg.PruneBytes() == 0 && s.reserve() == 0 && !s.volume.low {
 		return nil
 	}
 	free, err := s.available(s.root)
@@ -710,7 +710,7 @@ func (s *Store) measureSpace() error {
 	v.free = free
 	if !s.fits(v.needed) {
 		s.requestSpace(v.needed)
-	} else if v.low && (s.cfg.PruneGiB == 0 || free-s.reserve()-v.needed >= spaceMargin) {
+	} else if v.low && (s.cfg.PruneBytes() == 0 || free-s.reserve()-v.needed >= spaceMargin) {
 		s.log().Info("[storage-disk] Free disk space recovered", "free_bytes", free, "reserve_bytes", s.reserve())
 		v.low, v.needed, v.blockedErr = false, 0, nil
 		s.revision.Add(1)
@@ -735,7 +735,7 @@ func (s *Store) spaceError(reason string, needed uint64) error {
 
 // checkSpace verifies before a write that n bytes fit.
 func (s *Store) checkSpace(n uint64) error {
-	if s.cfg.PruneGiB == 0 && s.reserve() == 0 {
+	if s.cfg.PruneBytes() == 0 && s.reserve() == 0 {
 		return nil
 	}
 	if err := s.measureSpace(); err != nil {
